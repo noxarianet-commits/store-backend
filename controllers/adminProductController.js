@@ -248,6 +248,25 @@ async function updateChannels(req, res) {
             });
         }
 
+        const { data: product, error: fetchError } = await supabase
+            .from('products')
+            .select('product_type')
+            .eq('id', productId)
+            .single();
+
+        if (fetchError || !product) {
+            return res.status(404).json({ error: 'Produk tidak ditemukan' });
+        }
+
+        // Katalog web tidak pernah menjual produk postpaid. Jika admin
+        // mengaktifkan web lalu mematikan app, produk tagihan akan hilang dari
+        // semua channel tanpa cara mengembalikannya lewat UI.
+        if (product.product_type === 'postpaid' && channels.includes('web')) {
+            return res.status(400).json({
+                error: 'Produk tagihan hanya tersedia di channel app.',
+            });
+        }
+
         const { error } = await supabase
             .from('products')
             .update({ available_channels: channels })

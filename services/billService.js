@@ -3,6 +3,7 @@ const vendorRegistry = require('./vendors/vendorRegistry');
 const orderFulfillmentService = require('./orderFulfillmentService');
 const { isAvailableForChannel } = require('../utils/channel');
 const { generateOrderId, generateOrderAccessToken } = require('../utils/orderIds');
+const { resolveBillBasePrice } = require('../utils/orderCost');
 const { logger } = require('../utils/logger');
 
 const QUOTE_TTL_MINUTES = 10;
@@ -398,13 +399,9 @@ async function createOrder({ user, inquiryId, idempotencyKey }) {
 
         // Re-check the vendor balance immediately before debiting the user.
         // The quote could be a few minutes old.
+        const vendorCost = resolveBillBasePrice(variant, inquiry.bill_amount) ?? 0;
         const vendorAdapter = vendorRegistry.get(inquiry.vendor);
         if (vendorAdapter && typeof vendorAdapter.getBalance === 'function') {
-            const meta = variant.provider_meta || {};
-            const commission = Math.max(0, parseInt(meta.commission || 0, 10) || 0);
-            const vendorFee = Math.max(0, parseInt(meta.vendor_fee || 0, 10) || 0);
-            const vendorCost = Math.max(0, inquiry.bill_amount - commission + vendorFee);
-
             const balanceRes = await vendorAdapter.getBalance({ force: vendorCost >= 100000 });
             if (balanceRes.success && typeof balanceRes.balance === 'number' && balanceRes.balance < vendorCost) {
                 logger.warn('bill_order_vendor_balance_low', {
@@ -473,6 +470,23 @@ async function createOrder({ user, inquiryId, idempotencyKey }) {
 
         if (!rpcResult?.success) {
             return mapRpcError(rpcResult?.error, rpcResult?.message);
+        }
+
+        // Modal tagihan (pass-through) disimpan terpisah dari harga jual agar
+        // laporan harian menghitung laba dari selisih admin fee/komisi, bukan
+        // menganggap seluruh nominal tagihan sebagai laba.
+        if (!rpcResult.idempotent && vendorCost > 0) {
+            const { error: costError } = await supabase
+                .from('orders')
+                .update({ base_price: vendorCost })
+                .eq('id', rpcResult.order_id);
+
+            if (costError) {
+                logger.warn('bill_order_base_price_update_failed', {
+                    orderId: rpcResult.order_id,
+                    code: costError.code,
+                });
+            }
         }
 
         const { data: order } = await supabase

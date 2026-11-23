@@ -1,10 +1,15 @@
 const supabase = require('../supabase');
 const { logger } = require('../utils/logger');
+const { refundAmount } = require('../utils/refundPolicy');
+const { DAY_MS, wibDateRange } = require('../utils/reportTime');
 
-const DAY_MS = 24 * 60 * 60 * 1000;
 const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 const MAX_HISTORY_LIMIT = 90;
 const DEFAULT_HISTORY_LIMIT = 30;
+
+// PostgREST membatasi jumlah baris per request (default 1000). Laporan harus
+// membaca seluruh order satu hari, jadi hasilnya dipaginasi.
+const ORDER_PAGE_SIZE = 1000;
 
 // Pemisah key internal untuk peta harga modal. NUL tidak mungkin muncul di
 // nama produk/varian, jadi aman dipakai sebagai delimiter.
@@ -33,7 +38,8 @@ class InvalidDateError extends Error {
 
 /**
  * Validasi + normalisasi tanggal laporan (YYYY-MM-DD).
- * Laporan memakai tanggal UTC agar konsisten dengan orders.timestamp.
+ * Tanggal adalah kalender WIB (Asia/Jakarta), bukan UTC. Rentang UTC-nya
+ * dihitung oleh utils/reportTime.wibDateRange().
  */
 function normalizeDate(raw) {
     if (typeof raw !== 'string') {
@@ -61,6 +67,24 @@ function orderAmount(order) {
     const price = Number(order?.price) || 0;
     if (price > 0) return price;
     return Number(order?.pg_total) || 0;
+}
+
+/**
+ * Apakah order ini benar-benar mengembalikan uang ke pembeli?
+ *
+ * - REFUNDED: auto-refund setelah gagal diproses (balance/gateway).
+ * - CANCELLED + account_details.refund_intent='cancelled': order saldo yang
+ *   kedaluwarsa lalu direfund sebelum dibatalkan.
+ *
+ * CANCELLED biasa (belum bayar / kedaluwarsa / dibatalkan admin) TIDAK
+ * dihitung refund karena tidak ada uang yang kembali.
+ */
+function wasRefunded(order) {
+    const status = String(order?.status || '').toUpperCase();
+    if (status === 'REFUNDED') return true;
+
+    const refundIntent = String(order?.account_details?.refund_intent || '').toLowerCase();
+    return status === 'CANCELLED' && refundIntent === 'cancelled';
 }
 
 function productKey(vendor, productName) {
@@ -134,6 +158,15 @@ function resolveBasePrice(order, indexes) {
         if (Number.isFinite(stored)) return stored;
     }
 
+    // Order tagihan (postpaid): nilai tagihan adalah pass-through ke vendor.
+    // Modal yang tepat disimpan saat checkout (bill_amount - commission +
+    // vendor_fee); untuk order lama yang belum punya base_price, pakai
+    // bill_amount sebagai batas bawah agar laba tidak membengkak.
+    if (String(order.order_type || '').toLowerCase() === 'postpaid') {
+        const billAmount = Number(order.account_details?.bill_amount);
+        if (Number.isFinite(billAmount) && billAmount > 0) return billAmount;
+    }
+
     if (!order.product || !indexes) return 0;
 
     const key = productKey(order.vendor, order.product);
@@ -165,6 +198,7 @@ function summarize(orders, basePriceIndexes) {
     let completedOrders = 0;
     let revenue = 0;
     let refunded = 0;
+    let refundedOrders = 0;
     let baseCostEstimate = 0;
 
     for (const order of orders || []) {
@@ -187,8 +221,11 @@ function summarize(orders, basePriceIndexes) {
             entry.count += 1;
             entry.revenue += amount;
             productTotals.set(name, entry);
-        } else if (status === 'CANCELLED') {
-            refunded += amount;
+        } else if (wasRefunded(order)) {
+            // Hanya uang yang benar-benar kembali. Order CANCELLED yang belum
+            // pernah dibayar tidak masuk hitungan refund.
+            refunded += refundAmount(order);
+            refundedOrders += 1;
         }
     }
 
@@ -207,22 +244,39 @@ function summarize(orders, basePriceIndexes) {
             by_payment_type: byPaymentType,
             top_products: topProducts,
             base_cost_estimate: baseCostEstimate,
+            refunded_orders: refundedOrders,
         },
     };
 }
 
 async function fetchOrdersForDate(date) {
-    const start = new Date(`${date}T00:00:00.000Z`);
-    const end = new Date(start.getTime() + DAY_MS);
+    const { startIso, endIso } = wibDateRange(date);
+    const rows = [];
+    let from = 0;
 
-    const { data, error } = await supabase
-        .from('orders')
-        .select('id, product, variant, vendor, vendor_variant_id, base_price, status, price, pg_total, payment_type, timestamp')
-        .gte('timestamp', start.toISOString())
-        .lt('timestamp', end.toISOString());
+    for (;;) {
+        const { data, error } = await supabase
+            .from('orders')
+            .select(
+                'id, product, variant, vendor, vendor_variant_id, base_price, status, ' +
+                'price, pg_total, payment_type, order_type, account_details, timestamp'
+            )
+            .gte('timestamp', startIso)
+            .lt('timestamp', endIso)
+            .order('timestamp', { ascending: true })
+            .order('id', { ascending: true })
+            .range(from, from + ORDER_PAGE_SIZE - 1);
 
-    if (error) throw error;
-    return data || [];
+        if (error) throw error;
+
+        const page = data || [];
+        rows.push(...page);
+
+        if (page.length < ORDER_PAGE_SIZE) break;
+        from += ORDER_PAGE_SIZE;
+    }
+
+    return rows;
 }
 
 /**
@@ -264,9 +318,12 @@ async function computeStats(dateStr) {
 
     // Order baru sudah menyimpan modal di orders.base_price. Query katalog
     // hanya diperlukan bila ada order COMPLETED lama yang kolomnya NULL.
-    const needsCatalogueFallback = orders.some(
-        (order) => String(order?.status || '').toUpperCase() === 'COMPLETED' && order.base_price == null
-    );
+    // Order postpaid memakai bill_amount sebagai fallback, bukan katalog.
+    const needsCatalogueFallback = orders.some((order) => {
+        const status = String(order?.status || '').toUpperCase();
+        const orderType = String(order?.order_type || '').toLowerCase();
+        return status === 'COMPLETED' && order.base_price == null && orderType !== 'postpaid';
+    });
 
     const basePriceIndexes = needsCatalogueFallback
         ? await fetchProductBasePrices(orders.map((order) => order.product))
@@ -364,9 +421,11 @@ async function listDailyReports(options = {}) {
 
 module.exports = {
     DAY_MS,
+    ORDER_PAGE_SIZE,
     InvalidDateError,
     normalizeDate,
     orderAmount,
+    wasRefunded,
     buildBasePriceIndexes,
     resolveBasePrice,
     summarize,

@@ -17,4 +17,23 @@ function resolveOrderBasePrice(variant, providerQty) {
     return Number.isFinite(basePrice) ? basePrice : null;
 }
 
-module.exports = { resolveOrderBasePrice };
+/**
+ * Harga modal order tagihan (postpaid).
+ *
+ * Pelanggan membayar `bill_amount + admin_fee`; vendor menagih
+ * `bill_amount - commission + vendor_fee`. Selisihnya adalah laba kotor.
+ * Nilai ini disimpan ke orders.base_price supaya laporan tidak menganggap
+ * seluruh nominal tagihan sebagai laba.
+ */
+function resolveBillBasePrice(variant, billAmount) {
+    const amount = Number(billAmount);
+    if (!Number.isFinite(amount) || amount <= 0) return null;
+
+    const meta = variant?.provider_meta || {};
+    const commission = Math.max(0, parseInt(meta.commission || 0, 10) || 0);
+    const vendorFee = Math.max(0, parseInt(meta.vendor_fee || 0, 10) || 0);
+
+    return Math.max(0, amount - commission + vendorFee);
+}
+
+module.exports = { resolveOrderBasePrice, resolveBillBasePrice };

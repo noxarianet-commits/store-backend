@@ -302,25 +302,58 @@ if (cronEnabled) {
         }
     });
 
-    // Laporan harian — dibuat untuk tanggal UTC kemarin tepat setelah tengah
-    // malam UTC. report_date memakai UTC (migration 026), jadi jadwal ini
-    // memakai timezone UTC dan tidak bergantung pada timezone VPS.
-    cron.schedule('5 0 * * *', async () => {
-        try {
-            const dailyReportService = require('./services/dailyReportService');
-            const yesterday = new Date(Date.now() - 24 * 60 * 60 * 1000);
-            const date = yesterday.toISOString().slice(0, 10);
-            const { report, regenerated } = await dailyReportService.generateDailyReport(date);
+    // Laporan harian — hari bisnis memakai WIB (UTC+7). Cron berjalan tepat
+    // 00:05 WIB, yaitu 17:05 UTC hari sebelumnya. Laporan kemarin dihitung
+    // ulang paksa (force) supaya laporan parsial yang sempat dibuka admin
+    // ikut difinalkan tanpa perlu trigger manual.
+    const { previousWibDate, REPORT_TIMEZONE } = require('./utils/reportTime');
+    const dailyReportService = require('./services/dailyReportService');
+    let dailyReportRunning = false;
 
-            logger.info('daily_report_cron_completed', {
+    async function runDailyReportJob(date, { force = false, job = 'daily' } = {}) {
+        if (dailyReportRunning) {
+            logger.warn('daily_report_skipped_overlap', { job, date });
+            return;
+        }
+
+        dailyReportRunning = true;
+        try {
+            if (!force) {
+                const existing = await dailyReportService.getDailyReport(date);
+                if (existing) return;
+            }
+
+            const { report, regenerated } = await dailyReportService.generateDailyReport(date, { force });
+
+            logger.info('daily_report_job_completed', {
+                job,
                 date,
                 reportId: report?.id,
                 regenerated,
+                timezone: REPORT_TIMEZONE,
             });
         } catch (err) {
-            logger.error('daily_report_cron_failed', { error: err });
+            logger.error('daily_report_job_failed', { job, date, error: err });
+        } finally {
+            dailyReportRunning = false;
         }
-    }, { timezone: 'UTC' });
+    }
+
+    cron.schedule('5 0 * * *', async () => {
+        await runDailyReportJob(previousWibDate(), { force: true, job: 'daily-0005' });
+    }, { timezone: REPORT_TIMEZONE });
+
+    // Order yang dibuat 23:xx WIB kadang baru COMPLETED setelah 00:05 karena
+    // webhook/polling pembayaran. Segarkan sekali lagi pada 01:05 WIB.
+    cron.schedule('5 1 * * *', async () => {
+        await runDailyReportJob(previousWibDate(), { force: true, job: 'daily-refresh-0105' });
+    }, { timezone: REPORT_TIMEZONE });
+
+    // Jaring pengaman: bila proses mati tepat saat 00:05, laporan kemarin
+    // tetap dibuat otomatis (tanpa menunggu admin) pada cek per jam.
+    cron.schedule('20 * * * *', async () => {
+        await runDailyReportJob(previousWibDate(), { force: false, job: 'daily-catchup' });
+    }, { timezone: REPORT_TIMEZONE });
 
     logger.info('cron_scheduled', {
         paymentSchedule,
@@ -328,7 +361,7 @@ if (cronEnabled) {
         orderReconciliation: 'every 5 minutes',
         billQuoteCleanup: 'every 10 minutes',
         otpCleanup: 'daily 05:15',
-        dailyReport: 'daily 00:05 UTC (yesterday)',
+        dailyReport: 'daily 00:05 WIB (force) + 01:05 WIB refresh + hourly catch-up',
         pm2Instance: pm2Instance ?? null,
     });
 } else {

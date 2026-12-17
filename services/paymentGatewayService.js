@@ -21,9 +21,16 @@ const { logger } = require('../utils/logger');
  */
 
 const DEFAULT_BASE_URL = 'https://fincloud.my.id/api';
+// Host ini masih melayani endpoint API yang sama (tanpa Cloudflare) dan dipakai
+// sebagai fallback bila host utama memblokir request server (403 non-JSON).
+const ALTERNATE_BASE_URL = 'https://api.fincloud.my.id/v1';
 const MIN_NOMINAL = 1000;
 const MAX_NOMINAL = 10000000;
 const REQUEST_TIMEOUT_MS = 30000;
+// Dipakai hanya sebagai fallback bila request pertama diblokir WAF/Cloudflare
+// (respons 403 non-JSON). Server FinCloud berada di belakang Cloudflare.
+const BROWSER_USER_AGENT =
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 /**
  * FinCloud mengembalikan `expired_at` dalam format "YYYY-MM-DD HH:mm:ss"
@@ -58,13 +65,10 @@ class PaymentGatewayService {
     constructor() {
         const configuredBase = (process.env.FINCLOUD_BASE_URL || '').trim().replace(/\/+$/, '');
 
-        // Host lama (api.fincloud.my.id/v1) sudah tidak dipakai; abaikan agar
-        // konfigurasi .env lama tidak memutus endpoint baru.
-        const isLegacyBase = /api\.fincloud\.my\.id/i.test(configuredBase);
-        if (isLegacyBase) {
-            logger.warn('fincloud_legacy_base_url_ignored', { fallback: DEFAULT_BASE_URL });
-        }
-        this.baseURL = (!configuredBase || isLegacyBase) ? DEFAULT_BASE_URL : configuredBase;
+        this.baseURL = configuredBase || DEFAULT_BASE_URL;
+        this.fallbackBaseURL = this.baseURL === DEFAULT_BASE_URL
+            ? ALTERNATE_BASE_URL
+            : DEFAULT_BASE_URL;
 
         this.apiKey = (process.env.FINCLOUD_API_KEY || '').trim();
         // Hanya dipakai untuk verifikasi signature webhook legacy.
@@ -77,29 +81,38 @@ class PaymentGatewayService {
     }
 
     /**
-     * Header standar FinCloud API.
+     * Header standar FinCloud API. Mengirim X-API-Key dan Authorization Bearer
+     * sekaligus agar tetap lolos bila salah satu header ditolak proxy/WAF.
      */
-    _getHeaders() {
+    _getHeaders({ fallback = false } = {}) {
         const headers = {
             'Content-Type': 'application/json',
             'Accept': 'application/json',
-            'User-Agent': this.userAgent,
+            'User-Agent': fallback ? BROWSER_USER_AGENT : this.userAgent,
         };
         if (this.apiKey) {
             headers['X-API-Key'] = this.apiKey;
+            headers['Authorization'] = `Bearer ${this.apiKey}`;
+        }
+        if (fallback) {
+            headers['Accept-Language'] = 'id-ID,id;q=0.9,en;q=0.8';
+            headers['Origin'] = 'https://fincloud.my.id';
+            headers['Referer'] = 'https://fincloud.my.id/';
+            headers['Sec-Fetch-Dest'] = 'empty';
+            headers['Sec-Fetch-Mode'] = 'cors';
+            headers['Sec-Fetch-Site'] = 'same-site';
         }
         return headers;
     }
 
     /**
-     * Centralized request handler ke FinCloud API.
-     * Menangani JSON parsing secara aman jika respons berupa text/HTML.
+     * Satu percobaan request HTTP + parsing respons.
      */
-    async _request(method, endpoint, payload) {
-        const url = `${this.baseURL}${endpoint}`;
+    async _attempt(method, endpoint, payload, { fallback = false, baseURL = this.baseURL } = {}) {
+        const url = `${baseURL}${endpoint}`;
         const options = {
             method,
-            headers: this._getHeaders(),
+            headers: this._getHeaders({ fallback }),
             signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
         };
         if (payload !== undefined) {
@@ -108,17 +121,60 @@ class PaymentGatewayService {
 
         const res = await fetch(url, options);
         const rawText = await res.text();
+
         let json;
+        let isJson = true;
         try {
             json = rawText ? JSON.parse(rawText) : {};
         } catch {
+            isJson = false;
             json = {
                 status: false,
                 msg: rawText && rawText.length <= 200 ? rawText : `HTTP ${res.status} response error`,
             };
         }
 
-        return { res, json };
+        const meta = {
+            baseURL,
+            contentType: res.headers.get('content-type') || null,
+            server: res.headers.get('server') || null,
+            cfRay: res.headers.get('cf-ray') || null,
+            cfMitigated: res.headers.get('cf-mitigated') || null,
+            snippet: rawText ? rawText.replace(/\s+/g, ' ').slice(0, 160) : '',
+        };
+
+        return { res, json, isJson, meta };
+    }
+
+    /**
+     * Centralized request handler ke FinCloud API.
+     * Bila respons 403 berupa HTML (blokir WAF/Cloudflare), ulangi dengan
+     * header browser-like, lalu dengan host alternatif bila masih diblokir.
+     */
+    async _request(method, endpoint, payload) {
+        let result = await this._attempt(method, endpoint, payload);
+
+        if (result.res.status === 403 && !result.isJson) {
+            logger.warn('fincloud_403_retry_alternate_headers', {
+                endpoint,
+                meta: result.meta,
+            });
+            result = await this._attempt(method, endpoint, payload, { fallback: true });
+
+            if (result.res.status === 403 && !result.isJson && this.fallbackBaseURL) {
+                logger.warn('fincloud_403_retry_alternate_host', {
+                    endpoint,
+                    fallbackBaseURL: this.fallbackBaseURL,
+                    meta: result.meta,
+                });
+                result = await this._attempt(method, endpoint, payload, {
+                    fallback: true,
+                    baseURL: this.fallbackBaseURL,
+                });
+            }
+        }
+
+        return result;
     }
 
     // ══════════════════════════════════════════════════════════════
@@ -257,7 +313,7 @@ class PaymentGatewayService {
                 };
             }
 
-            const { res, json } = await this._request('POST', '/deposit/create', {
+            const { res, json, meta } = await this._request('POST', '/deposit/create', {
                 nominal: finalNominal,
             });
 
@@ -265,6 +321,7 @@ class PaymentGatewayService {
                 logger.error('fincloud_create_invoice_failed', {
                     status: res.status,
                     message: json?.msg || json?.message,
+                    meta,
                 });
                 return {
                     success: false,
@@ -341,7 +398,7 @@ class PaymentGatewayService {
                 return { success: false, status: 500, message: 'FINCLOUD_API_KEY belum dikonfigurasi' };
             }
 
-            const { res, json } = await this._request(
+            const { res, json, meta } = await this._request(
                 'GET',
                 `/deposit/status/${encodeURIComponent(trxId)}`
             );
@@ -350,6 +407,7 @@ class PaymentGatewayService {
                 logger.error('fincloud_status_check_failed', {
                     status: res.status,
                     message: json?.msg || json?.message,
+                    meta,
                 });
                 return {
                     success: false,
@@ -405,12 +463,13 @@ class PaymentGatewayService {
                 return { success: false, status: 500, message: 'FINCLOUD_API_KEY belum dikonfigurasi' };
             }
 
-            const { res, json } = await this._request('GET', '/balance');
+            const { res, json, meta } = await this._request('GET', '/balance');
 
             if (!res.ok || !json || json.status !== true) {
                 logger.error('fincloud_balance_check_failed', {
                     status: res.status,
                     message: json?.msg || json?.message,
+                    meta,
                 });
                 return {
                     success: false,

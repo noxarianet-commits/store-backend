@@ -1,11 +1,9 @@
-const { logger } = require('../utils/logger');
-
 /**
  * Read the active payment gateway setting.
  *
- * DYQRIS is the safe default. FinCloud may still be selected explicitly for
- * historical compatibility, but missing/invalid configuration must never
- * silently reactivate the legacy provider.
+ * DYQRIS is the safe default. FinCloud can be activated explicitly via the
+ * `payment_gateway` setting; it uses Deposit Dynamic QRIS and confirms
+ * payments by polling `GET /deposit/status/:trx_id` (no webhook required).
  *
  * Returns 'dyqris' (default) | 'sekalipay' | 'fincloud'.
  */
@@ -36,21 +34,7 @@ async function getActivePaymentGateway() {
         const strVal = String(val).toLowerCase().trim();
         if (strVal === 'sekalipay') return 'sekalipay';
         if (strVal === 'dyqris') return 'dyqris';
-        if (strVal === 'fincloud') {
-            // Never create new FinCloud invoices while its webhook is
-            // disabled: confirmations would be ignored and payments could be
-            // lost. Historical FinCloud orders are still handled by polling.
-            if (process.env.FINCLOUD_WEBHOOK_ENABLED === 'true') return 'fincloud';
-
-            logger.sampled(
-                'warn',
-                'fincloud_gateway_disabled_fallback',
-                60000,
-                'fincloud_gateway_disabled_fallback',
-                { fallback: DEFAULT_PAYMENT_GATEWAY }
-            );
-            return DEFAULT_PAYMENT_GATEWAY;
-        }
+        if (strVal === 'fincloud') return 'fincloud';
         return DEFAULT_PAYMENT_GATEWAY;
     } catch {
         return DEFAULT_PAYMENT_GATEWAY;

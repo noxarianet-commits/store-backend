@@ -583,31 +583,26 @@ async function createPayment(req, res) {
 
         } else if (pgProvider === 'fincloud') {
             const pgResult = await paymentGatewayService.createInvoice({
-                reffId: orderId,
                 nominal: amount,
             });
             if (!pgResult.success) {
                 return res.status(pgResult.status || 502).json({ error: `Gagal membuat pembayaran: ${pgResult.message}` });
             }
             pgData = pgResult.data;
-            const nominalAsli = pgData.nominal || pgData.nominal_asli || amount;
-            const totalBayar = pgData.total_bayar || pgData.nominal_total || (nominalAsli + (pgData.kode_unik || 0));
             pgFee = pgData.fee || 0;
-            pgTotal = totalBayar;
-            pgInvoice = String(pgData.reff_id || pgData.external_id || pgData.id_depo || orderId);
-            pgPaymentLink = pgData.checkout_url || pgData.invoice_url || null;
-            pgQrLink = pgData.qris_url || pgData.qr_url || (pgData.qris_string ? `https://api.qrserver.com/v1/create-qr-code/?size=400x400&data=${encodeURIComponent(pgData.qris_string)}` : null);
+            pgTotal = pgData.total_bayar || (amount + pgFee);
+            pgInvoice = String(pgData.trx_id);
+            pgPaymentLink = pgData.qr_url || pgData.qr_image_url || null;
+            pgQrLink = pgData.qr_image_url || pgData.qr_url || (pgData.qr_string ? `https://api.qrserver.com/v1/create-qr-code/?size=400x400&data=${encodeURIComponent(pgData.qr_string)}` : null);
         } else {
             return res.status(500).json({ error: 'Payment gateway tidak dikenali' });
         }
 
         const effectiveUniqueCode = pgProvider === 'dyqris'
             ? (pgData.actual_amount ? (pgData.actual_amount - amount) : 0)
-            : pgProvider === 'sekalipay'
+            : pgProvider === 'sekalipay' || pgProvider === 'fincloud'
                 ? 0
-                : pgProvider === 'fincloud'
-                    ? (pgData.kode_unik !== undefined ? pgData.kode_unik : ((pgTotal || amount) - amount))
-                    : uniqueCode;
+                : uniqueCode;
 
         // Optimistically deduct vendor balance in cache
         if (actualVendor === 'okeconnect') {
@@ -705,7 +700,7 @@ async function createPayment(req, res) {
                 access_token: orderAccessToken,
                 invoice: pgInvoice,
                 amount,
-                unique_code: uniqueCode,
+                unique_code: effectiveUniqueCode,
                 fee: pgFee,
                 total: pgTotal,
                 payment_code: 'QRIS',
@@ -879,7 +874,7 @@ async function cancelPayment(req, res) {
 
         const { data: order, error: fetchError } = await supabase
             .from('orders')
-            .select('id, status, payment_type, price, pg_provider, user_id, order_access_token, account_details')
+            .select('id, status, payment_type, price, pg_provider, pg_invoice, user_id, order_access_token, account_details')
             .eq('id', order_id)
             .single();
 
@@ -940,8 +935,36 @@ async function cancelPayment(req, res) {
             return res.json({ success: true, message: 'Invoice berhasil dibatalkan dan saldo dikembalikan' });
         }
 
-        if (order.pg_provider !== 'sekalipay' && order.pg_provider !== 'dyqris') {
-            await paymentGatewayService.cancelInvoice(order_id);
+        // FinCloud tidak punya endpoint cancel. Cek status dulu: bila ternyata
+        // sudah dibayar, jangan batalkan — proses fulfillment order tersebut.
+        if (order.pg_provider === 'fincloud' && order.pg_invoice) {
+            try {
+                await paymentPollingService.processOrder({
+                    id: order.id,
+                    pg_provider: 'fincloud',
+                    pg_invoice: order.pg_invoice,
+                });
+            } catch (checkErr) {
+                logger.warn('fincloud_cancel_status_check_failed', {
+                    orderId: order.id,
+                    message: checkErr.message,
+                });
+            }
+
+            const { data: latest } = await supabase
+                .from('orders')
+                .select('status')
+                .eq('id', order.id)
+                .maybeSingle();
+
+            if (latest && latest.status !== 'PENDING') {
+                if (latest.status === 'CANCELLED') {
+                    return res.json({ success: true, message: 'Invoice berhasil dibatalkan' });
+                }
+                return res.status(409).json({
+                    error: 'Pembayaran sudah diterima. Pesanan sedang diproses dan tidak dapat dibatalkan.',
+                });
+            }
         }
 
         await supabase.from('orders').update({ status: 'CANCELLED' }).eq('id', order_id);

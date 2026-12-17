@@ -2,37 +2,82 @@ const crypto = require('crypto');
 const { logger } = require('../utils/logger');
 
 /**
- * PaymentGatewayService — Client untuk FinCloud Payment Gateway API (Dynamic QRIS).
+ * PaymentGatewayService — Client untuk FinCloud REST API (Deposit Dynamic QRIS).
  *
- * Base URL: https://api.fincloud.my.id/v1
- * Auth: Body/Query param `apikey`
- * Content-Type: application/json
+ * Dokumentasi: docs/fincloud_api_docs.md
+ * Base URL: https://fincloud.my.id/api
+ * Auth: Header `X-API-Key: fc_live_...` (atau `Authorization: Bearer`)
  *
- * Endpoints:
- *   POST /create_invoice  — Buat tagihan Dynamic QRIS baru
- *   POST /cek_status      — Cek status tagihan (mendukung external_id & reff_id)
- *   POST /cancel_invoice   — Batalkan tagihan
- *   POST /profile         — Cek profil dan saldo akun
+ * Endpoint yang dipakai:
+ *   POST /deposit/create          — Buat tagihan deposit Dynamic QRIS
+ *   GET  /deposit/status/:trx_id  — Cek status pembayaran deposit
+ *   GET  /balance                 — Cek saldo & profil akun
+ *
+ * Catatan:
+ * - Tidak ada webhook dan tidak ada endpoint cancel; konfirmasi pembayaran
+ *   dilakukan dengan polling status deposit berdasarkan `trx_id`.
+ * - Signature MD5/HMAC & verifyWebhookSignature dipertahankan hanya untuk
+ *   endpoint webhook legacy (`/api/webhooks/payment-gateway`).
  */
+
+const DEFAULT_BASE_URL = 'https://fincloud.my.id/api';
+const MIN_NOMINAL = 1000;
+const MAX_NOMINAL = 10000000;
+const REQUEST_TIMEOUT_MS = 30000;
+
+/**
+ * FinCloud mengembalikan `expired_at` dalam format "YYYY-MM-DD HH:mm:ss"
+ * (waktu WIB / Asia/Jakarta, UTC+7). Normalisasi ke ISO-8601 agar aman
+ * dibandingkan dengan timestamp lain di database.
+ *
+ * @param {string|null|undefined} value
+ * @returns {string|null} ISO string atau null bila tidak valid
+ */
+function parseFincloudDateTime(value) {
+    if (!value) return null;
+    const str = String(value).trim();
+
+    // Sudah ISO-8601 dengan timezone eksplisit.
+    if (/^\d{4}-\d{2}-\d{2}T.*(Z|[+-]\d{2}:?\d{2})$/i.test(str)) {
+        const parsed = new Date(str);
+        return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString();
+    }
+
+    const match = str.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?$/);
+    if (match) {
+        const iso = `${match[1]}-${match[2]}-${match[3]}T${match[4]}:${match[5]}:${match[6] || '00'}+07:00`;
+        const parsed = new Date(iso);
+        return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString();
+    }
+
+    const fallback = new Date(str);
+    return Number.isNaN(fallback.getTime()) ? null : fallback.toISOString();
+}
+
 class PaymentGatewayService {
     constructor() {
-        this.baseURL = (
-            process.env.FINCLOUD_BASE_URL || 'https://api.fincloud.my.id/v1'
-        ).replace(/\/+$/, '');
+        const configuredBase = (process.env.FINCLOUD_BASE_URL || '').trim().replace(/\/+$/, '');
+
+        // Host lama (api.fincloud.my.id/v1) sudah tidak dipakai; abaikan agar
+        // konfigurasi .env lama tidak memutus endpoint baru.
+        const isLegacyBase = /api\.fincloud\.my\.id/i.test(configuredBase);
+        if (isLegacyBase) {
+            logger.warn('fincloud_legacy_base_url_ignored', { fallback: DEFAULT_BASE_URL });
+        }
+        this.baseURL = (!configuredBase || isLegacyBase) ? DEFAULT_BASE_URL : configuredBase;
 
         this.apiKey = (process.env.FINCLOUD_API_KEY || '').trim();
+        // Hanya dipakai untuk verifikasi signature webhook legacy.
         this.secretKey = (
             process.env.FINCLOUD_SECRET_KEY ||
             process.env.FINCLOUD_PPOB_WEBHOOK_SECRET ||
             ''
         ).trim();
-        this.userAgent = (process.env.FINCLOUD_USER_AGENT || 'fincloud-api-client/1.0').trim();
+        this.userAgent = (process.env.FINCLOUD_USER_AGENT || 'fincloud-api-client/2.0').trim();
     }
 
     /**
      * Header standar FinCloud API.
-     * Menggunakan User-Agent, Accept, dan Authorization Bearer token untuk
-     * menghindari Cloudflare challenge / WAF blocking pada server / VPS.
      */
     _getHeaders() {
         const headers = {
@@ -41,28 +86,31 @@ class PaymentGatewayService {
             'User-Agent': this.userAgent,
         };
         if (this.apiKey) {
-            headers['Authorization'] = `Bearer ${this.apiKey}`;
+            headers['X-API-Key'] = this.apiKey;
         }
         return headers;
     }
 
     /**
-     * Centralized POST request handler ke FinCloud API.
-     * Menangani JSON parsing secara aman jika respons berupa text/HTML (e.g. status 502/Cloudflare).
+     * Centralized request handler ke FinCloud API.
+     * Menangani JSON parsing secara aman jika respons berupa text/HTML.
      */
-    async _post(endpoint, payload) {
+    async _request(method, endpoint, payload) {
         const url = `${this.baseURL}${endpoint}`;
-        const res = await fetch(url, {
-            method: 'POST',
+        const options = {
+            method,
             headers: this._getHeaders(),
-            body: JSON.stringify(payload),
-            signal: AbortSignal.timeout(30000),
-        });
+            signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        };
+        if (payload !== undefined) {
+            options.body = JSON.stringify(payload);
+        }
 
+        const res = await fetch(url, options);
         const rawText = await res.text();
         let json;
         try {
-            json = JSON.parse(rawText);
+            json = rawText ? JSON.parse(rawText) : {};
         } catch {
             json = {
                 status: false,
@@ -74,12 +122,11 @@ class PaymentGatewayService {
     }
 
     // ══════════════════════════════════════════════════════════════
-    // SIGNATURE HELPERS
+    // SIGNATURE HELPERS (LEGACY WEBHOOK ONLY)
     // ══════════════════════════════════════════════════════════════
 
     /**
      * Generate MD5 signature dari gabungan string.
-     * Digunakan oleh endpoint FinCloud v1 create_invoice: MD5(apiKey + nominal + reffId).
      * @param {...string} parts
      * @returns {string} MD5 hex digest
      */
@@ -100,25 +147,23 @@ class PaymentGatewayService {
     }
 
     /**
-     * Verifikasi webhook signature dari FinCloud callback.
+     * Verifikasi webhook signature dari callback FinCloud legacy.
      * Mendukung format HMAC-SHA256 dan MD5 fallback.
      *
      * @param {object} params
-     * @param {string} params.reffId - reff_id dari callback
-     * @param {string} [params.status] - status / event dari callback
-     * @param {string} [params.receivedSignature] - Nilai signature yang diterima
-     * @param {string} [params.rawBody] - Raw body string
+     * @param {string} params.reffId
+     * @param {string} [params.status]
+     * @param {string} [params.receivedSignature]
+     * @param {string} [params.rawBody]
      * @returns {boolean}
      */
     verifyWebhookSignature({ reffId, status = '', receivedSignature = '', rawBody = '' }) {
         if (!receivedSignature) {
-            // FinCloud dokumentasi terbaru tidak mencantumkan signature wajib di body callback
             return true;
         }
 
         const cleanSig = String(receivedSignature).trim().toLowerCase();
 
-        // 1. Cek HMAC-SHA256 jika ada secretKey
         if (this.secretKey) {
             const hmacCandidates = [
                 this.generateHmacSignature(rawBody),
@@ -131,7 +176,6 @@ class PaymentGatewayService {
             }
         }
 
-        // 2. Cek MD5 legacy format
         const md5Candidates = [
             this.generateMD5Signature(this.apiKey, reffId, status),
             this.generateMD5Signature(this.apiKey, reffId),
@@ -151,7 +195,7 @@ class PaymentGatewayService {
     // ══════════════════════════════════════════════════════════════
 
     _handleError(error, context) {
-        if (error.response) {
+        if (error && error.response) {
             const status = error.response.status;
             let data;
             try {
@@ -172,79 +216,101 @@ class PaymentGatewayService {
                 message: data?.msg || data?.message || 'UNKNOWN_ERROR',
             };
         }
-        logger.error('fincloud_network_failed', { context, message: error.message });
+        logger.error('fincloud_network_failed', { context, message: error?.message });
         return {
             success: false,
             status: 0,
-            message: 'NETWORK_ERROR',
+            message: error?.name === 'TimeoutError' ? 'REQUEST_TIMEOUT' : 'NETWORK_ERROR',
         };
     }
 
     // ══════════════════════════════════════════════════════════════
-    // CREATE INVOICE (Buat Tagihan QRIS)
+    // CREATE DEPOSIT QRIS (Buat Tagihan)
     // ══════════════════════════════════════════════════════════════
 
     /**
-     * POST /create_invoice
-     * Buat tagihan QRIS dinamis baru sesuai dokumentasi FinCloud v1.
+     * POST /deposit/create
+     * Buat tagihan deposit Dynamic QRIS baru.
      *
      * @param {object} params
-     * @param {string} params.reffId  - ID pesanan unik dari sistem kita (= orderId / external_id)
-     * @param {number} params.nominal - Nominal tagihan (min 1000)
+     * @param {number} params.nominal - Nominal tagihan (Rp 1.000 – Rp 10.000.000)
      * @param {number} [params.amount] - Alias untuk nominal
      * @returns {Promise<{ success: boolean, data?: object, message?: string }>}
      */
-    async createInvoice({ reffId, nominal, amount }) {
+    async createInvoice({ nominal, amount } = {}) {
         try {
-            const finalNominal = parseInt(nominal || amount, 10);
-            const externalId = String(reffId);
+            if (!this.apiKey) {
+                logger.error('fincloud_api_key_missing');
+                return {
+                    success: false,
+                    status: 500,
+                    message: 'FINCLOUD_API_KEY belum dikonfigurasi',
+                };
+            }
 
-            // Signature format untuk FinCloud v1: MD5(apiKey + nominal + reffId)
-            const signature = this.generateMD5Signature(
-                this.apiKey,
-                String(finalNominal),
-                externalId
-            );
+            const finalNominal = parseInt(nominal ?? amount, 10);
+            if (!Number.isFinite(finalNominal) || finalNominal < MIN_NOMINAL || finalNominal > MAX_NOMINAL) {
+                return {
+                    success: false,
+                    status: 400,
+                    message: `Nominal FinCloud harus antara Rp ${MIN_NOMINAL.toLocaleString('id-ID')} dan Rp ${MAX_NOMINAL.toLocaleString('id-ID')}`,
+                };
+            }
 
-            const payload = {
-                apikey: this.apiKey,
-                amount: finalNominal,
+            const { res, json } = await this._request('POST', '/deposit/create', {
                 nominal: finalNominal,
-                external_id: externalId,
-                reff_id: externalId,
-                signature,
-            };
+            });
 
-            const { res, json } = await this._post('/create_invoice', payload);
-
-            if (!res.ok || !json.status) {
-                logger.error('fincloud_create_invoice_failed', { status: res.status, message: json?.msg || json?.message });
+            if (!res.ok || !json || json.status !== true) {
+                logger.error('fincloud_create_invoice_failed', {
+                    status: res.status,
+                    message: json?.msg || json?.message,
+                });
                 return {
                     success: false,
                     status: res.status,
-                    message: json.msg || 'Gagal membuat invoice',
+                    message: json?.msg || json?.message || 'Gagal membuat invoice',
                 };
             }
 
             const d = json.data || {};
+            const trxId = d.trx_id ? String(d.trx_id) : null;
+            if (!trxId) {
+                logger.error('fincloud_create_invoice_missing_trx_id');
+                return {
+                    success: false,
+                    status: 502,
+                    message: 'FinCloud tidak mengembalikan trx_id',
+                };
+            }
+
             const qrisString = d.qris_string || null;
-            const qrisUrl = d.qris_url || (qrisString
+            const qrImageUrl = d.qr_image_url || d.qr_url || (qrisString
                 ? `https://api.qrserver.com/v1/create-qr-code/?size=400x400&data=${encodeURIComponent(qrisString)}`
                 : null);
+            const fee = Number(d.fee) || 0;
+            const totalBayar = Number(d.total_bayar) || (finalNominal + fee);
 
             return {
                 success: true,
                 data: {
-                    ...d,
-                    reff_id: d.reff_id || externalId,
-                    external_id: d.reff_id || externalId,
-                    nominal: d.nominal || finalNominal,
-                    kode_unik: d.kode_unik !== undefined ? d.kode_unik : 0,
-                    total_bayar: d.total_bayar || (finalNominal + (d.kode_unik || 0)),
+                    trx_id: trxId,
+                    // Alias untuk kompatibilitas pemanggil lama.
+                    reff_id: trxId,
+                    external_id: trxId,
+                    id_depo: trxId,
+                    nominal: Number(d.nominal) || finalNominal,
+                    fee,
+                    total_bayar: totalBayar,
+                    qr_string: qrisString,
                     qris_string: qrisString,
-                    qris_url: qrisUrl,
-                    checkout_url: d.checkout_url || null,
-                    expired_at: d.expired_at || null,
+                    qr_url: d.qr_url || qrImageUrl,
+                    qr_image_url: qrImageUrl,
+                    qris_url: qrImageUrl,
+                    checkout_url: null,
+                    status: String(d.status || 'pending').toLowerCase(),
+                    expired_at: parseFincloudDateTime(d.expired_at),
+                    expired_at_raw: d.expired_at || null,
                 },
                 message: json.msg,
             };
@@ -254,41 +320,48 @@ class PaymentGatewayService {
     }
 
     // ══════════════════════════════════════════════════════════════
-    // CHECK INVOICE STATUS (Cek Status Tagihan)
+    // CHECK DEPOSIT STATUS (Cek Status Tagihan)
     // ══════════════════════════════════════════════════════════════
 
     /**
-     * POST /cek_status
-     * Cek status tagihan QRIS via external_id / reff_id.
+     * GET /deposit/status/:trx_id
+     * Cek status pembayaran deposit QRIS.
      *
-     * @param {string} identifier - external_id / reff_id invoice
-     * @returns {Promise<{ success: boolean, data?: object }>}
+     * @param {string} identifier - trx_id FinCloud (DEPO-...)
+     * @returns {Promise<{ success: boolean, data?: object, message?: string }>}
      */
     async checkInvoiceStatus(identifier) {
         try {
-            const externalId = String(identifier);
+            const trxId = String(identifier || '').trim();
+            if (!trxId) {
+                return { success: false, status: 400, message: 'trx_id wajib diisi' };
+            }
+            if (!this.apiKey) {
+                logger.error('fincloud_api_key_missing');
+                return { success: false, status: 500, message: 'FINCLOUD_API_KEY belum dikonfigurasi' };
+            }
 
-            const payload = {
-                apikey: this.apiKey,
-                external_id: externalId,
-                reff_id: externalId,
-            };
+            const { res, json } = await this._request(
+                'GET',
+                `/deposit/status/${encodeURIComponent(trxId)}`
+            );
 
-            const { res, json } = await this._post('/cek_status', payload);
-
-            if (!res.ok) {
-                logger.error('fincloud_status_check_failed', { status: res.status, message: json?.msg || json?.message });
+            if (!res.ok || !json || json.status !== true || !json.data) {
+                logger.error('fincloud_status_check_failed', {
+                    status: res.status,
+                    message: json?.msg || json?.message,
+                });
                 return {
                     success: false,
                     status: res.status,
-                    message: json.msg || 'Gagal cek status',
+                    message: json?.msg || json?.message || 'Gagal cek status',
                 };
             }
 
             return {
                 success: true,
                 status: json.status,
-                data: json.data || null,
+                data: json.data,
                 message: json.msg || '',
             };
         } catch (error) {
@@ -297,45 +370,22 @@ class PaymentGatewayService {
     }
 
     // ══════════════════════════════════════════════════════════════
-    // CANCEL INVOICE (Batalkan Tagihan)
+    // CANCEL INVOICE
     // ══════════════════════════════════════════════════════════════
 
     /**
-     * POST /cancel_invoice
-     * Batalkan tagihan agar statusnya berubah menjadi expired/cancelled.
+     * API FinCloud baru tidak menyediakan endpoint pembatalan tagihan deposit.
+     * Tagihan akan kedaluwarsa sendiri sesuai `expired_at`; pembatalan lokal
+     * cukup menandai order CANCELLED.
      *
-     * @param {string} identifier - external_id / reff_id yang ingin dibatalkan
-     * @returns {Promise<{ success: boolean, message?: string }>}
+     * @returns {Promise<{ success: boolean, unsupported: boolean, message: string }>}
      */
-    async cancelInvoice(identifier) {
-        try {
-            const externalId = String(identifier);
-
-            const payload = {
-                apikey: this.apiKey,
-                external_id: externalId,
-                reff_id: externalId,
-            };
-
-            const { res, json } = await this._post('/cancel_invoice', payload);
-
-            if (!res.ok || !json.status) {
-                logger.error('fincloud_cancel_invoice_failed', { status: res.status, message: json?.msg || json?.message });
-                return {
-                    success: false,
-                    status: res.status,
-                    message: json.msg || 'Gagal membatalkan invoice',
-                };
-            }
-
-            return {
-                success: true,
-                message: json.msg || 'Invoice berhasil dibatalkan',
-                data: json.data,
-            };
-        } catch (error) {
-            return this._handleError(error, `cancelInvoice(${identifier})`);
-        }
+    async cancelInvoice() {
+        return {
+            success: true,
+            unsupported: true,
+            message: 'FinCloud tidak menyediakan endpoint pembatalan tagihan',
+        };
     }
 
     // ══════════════════════════════════════════════════════════════
@@ -343,29 +393,29 @@ class PaymentGatewayService {
     // ══════════════════════════════════════════════════════════════
 
     /**
-     * POST /profile
-     * Ambil informasi profil merchant & saldo akun FinCloud.
-     * Format: timestamp + MD5(timestamp + apiKey).
+     * GET /balance
+     * Ambil informasi akun dan sisa saldo FinCloud.
      *
-     * @returns {Promise<{ success: boolean, data?: object }>}
+     * @returns {Promise<{ success: boolean, data?: object, message?: string }>}
      */
     async checkBalance() {
         try {
-            const timestamp = Math.floor(Date.now() / 1000).toString();
-            const signature = this.generateMD5Signature(timestamp, this.apiKey);
+            if (!this.apiKey) {
+                logger.error('fincloud_api_key_missing');
+                return { success: false, status: 500, message: 'FINCLOUD_API_KEY belum dikonfigurasi' };
+            }
 
-            const { res, json } = await this._post('/profile', {
-                apikey: this.apiKey,
-                timestamp,
-                signature,
-            });
+            const { res, json } = await this._request('GET', '/balance');
 
-            if (!res.ok || !json.status) {
-                logger.error('fincloud_balance_check_failed', { status: res.status, message: json?.msg || json?.message });
+            if (!res.ok || !json || json.status !== true) {
+                logger.error('fincloud_balance_check_failed', {
+                    status: res.status,
+                    message: json?.msg || json?.message,
+                });
                 return {
                     success: false,
                     status: res.status,
-                    message: json.msg || 'Gagal cek saldo',
+                    message: json?.msg || json?.message || 'Gagal cek saldo',
                 };
             }
 

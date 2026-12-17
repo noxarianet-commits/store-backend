@@ -2,7 +2,7 @@ const supabase = require('../supabase');
 const mobileOrderService = require('../services/mobileOrderService');
 const billService = require('../services/billService');
 const orderStatusService = require('../services/orderStatusService');
-const paymentGatewayService = require('../services/paymentGatewayService');
+const paymentPollingService = require('../services/paymentPollingService');
 const balanceService = require('../services/balanceService');
 const { logger } = require('../utils/logger');
 const { sanitizeAccountDetails } = require('../utils/orderPresenter');
@@ -208,13 +208,36 @@ async function cancel(req, res) {
             return res.json({ success: true, message: 'Pesanan berhasil dibatalkan dan saldo dikembalikan.' });
         }
 
-        if (order.pg_provider !== 'sekalipay' && order.pg_provider !== 'dyqris') {
+        // FinCloud tidak punya endpoint cancel. Cek status dulu: bila ternyata
+        // sudah dibayar, jangan batalkan — proses fulfillment order tersebut.
+        if (order.pg_provider === 'fincloud' && order.pg_invoice) {
             try {
-                await paymentGatewayService.cancelInvoice(order.pg_invoice || order.id);
-            } catch (cancelErr) {
+                await paymentPollingService.processOrder({
+                    id: order.id,
+                    pg_provider: 'fincloud',
+                    pg_invoice: order.pg_invoice,
+                });
+            } catch (checkErr) {
                 logger.warn('mobile_order_cancel_gateway_failed', {
                     orderId: order.id,
-                    message: cancelErr.message,
+                    message: checkErr.message,
+                });
+            }
+
+            const { data: latest } = await supabase
+                .from('orders')
+                .select('status')
+                .eq('id', order.id)
+                .maybeSingle();
+
+            if (latest && latest.status !== 'PENDING') {
+                if (latest.status === 'CANCELLED') {
+                    return res.json({ success: true, message: 'Pesanan berhasil dibatalkan.' });
+                }
+                return res.status(409).json({
+                    success: false,
+                    code: 'ORDER_NOT_CANCELLABLE',
+                    error: 'Pembayaran sudah diterima. Pesanan sedang diproses dan tidak dapat dibatalkan.',
                 });
             }
         }

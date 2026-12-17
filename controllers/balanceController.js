@@ -60,16 +60,14 @@ async function createTopup(req, res) {
             total = pgRes.data.total || amount;
             pgExpiredAt = pgRes.data.expired_at ? new Date(pgRes.data.expired_at) : new Date(Date.now() + 30 * 60 * 1000);
         } else if (pgProvider === 'fincloud') {
-            // Legacy provider, only used when explicitly selected in settings.
             const pgRes = await paymentGatewayService.createInvoice({
-                reffId: topupId,
                 nominal: amount,
             });
-            if (!pgRes.success) throw new Error(pgRes.message || 'Fincloud createInvoice failed');
-            pgInvoice = String(pgRes.data.reff_id || pgRes.data.external_id || pgRes.data.id_depo || topupId);
-            qrLink = pgRes.data.qris_url || pgRes.data.qr_url || (pgRes.data.qris_string ? `https://api.qrserver.com/v1/create-qr-code/?size=400x400&data=${encodeURIComponent(pgRes.data.qris_string)}` : null);
-            total = pgRes.data.total_bayar || pgRes.data.nominal_total || amount;
-            pgExpiredAt = new Date(Date.now() + 30 * 60 * 1000);
+            if (!pgRes.success) throw new Error(pgRes.message || 'FinCloud createInvoice failed');
+            pgInvoice = String(pgRes.data.trx_id);
+            qrLink = pgRes.data.qr_image_url || pgRes.data.qr_url || (pgRes.data.qr_string ? `https://api.qrserver.com/v1/create-qr-code/?size=400x400&data=${encodeURIComponent(pgRes.data.qr_string)}` : null);
+            total = pgRes.data.total_bayar || (amount + (pgRes.data.fee || 0));
+            pgExpiredAt = pgRes.data.expired_at ? new Date(pgRes.data.expired_at) : new Date(Date.now() + 30 * 60 * 1000);
         } else {
             throw new Error('Payment gateway tidak dikenali');
         }
@@ -168,7 +166,7 @@ async function getTopupStatus(req, res) {
                     const statusRes = await paymentGatewayService.checkInvoiceStatus(tx.pg_invoice || tx.reference_id);
                     const s = statusRes.success && statusRes.data ? (statusRes.data.status || '').toUpperCase() : '';
                     if (s === 'PAID' || s === 'SUCCESS') isPaid = true;
-                    else if (s === 'EXPIRED' || s === 'CANCELLED') isExpired = true;
+                    else if (s === 'EXPIRED' || s === 'CANCELLED' || s === 'FAILED') isExpired = true;
                 } else {
                     // Unknown/missing provider: do not assume FinCloud.
                     logger.sampled(

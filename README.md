@@ -12,7 +12,8 @@ Entry point: `server.js`.
 - Alur order: `POST /api/payments/create` → pembayaran QRIS → webhook/polling
   konfirmasi pembayaran → fulfillment otomatis ke vendor → status order berubah.
 - Gateway pembayaran dipilih dari setting `payment_gateway` (default **DYQRIS**;
-  `sekalipay` didukung; `fincloud` legacy, nonaktif kecuali `FINCLOUD_WEBHOOK_ENABLED=true`).
+  mendukung `sekalipay` dan `fincloud`). FinCloud memakai Deposit Dynamic QRIS
+  (`FINCLOUD_API_KEY`, cek status via polling, tanpa webhook).
 - Backend **tidak** mengirim pesan WhatsApp langsung — notifikasi lewat bot
   terpisah di `../bot-noxarianet` (Order + tiket baru, via Supabase Realtime).
   Backend tetap berfungsi tanpa bot.

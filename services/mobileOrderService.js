@@ -475,19 +475,17 @@ async function createGatewayOrder({ orderId, orderAccessToken, amount, profile, 
         pgPaymentLink = pgData.payment_link || pgData.checkout_url || null;
         pgQrLink = pgData.qr_link || pgData.payment_link || null;
     } else if (pgProvider === 'fincloud') {
-        const pgResult = await paymentGatewayService.createInvoice({ reffId: orderId, nominal: amount });
+        const pgResult = await paymentGatewayService.createInvoice({ nominal: amount });
         if (!pgResult.success) {
             return fail(pgResult.status || 502, 'PG_CREATE_FAILED', `Gagal membuat pembayaran: ${pgResult.message}`);
         }
         pgData = pgResult.data;
-        const nominalAsli = pgData.nominal || pgData.nominal_asli || amount;
-        const totalBayar = pgData.total_bayar || pgData.nominal_total || (nominalAsli + (pgData.kode_unik || 0));
         pgFee = pgData.fee || 0;
-        pgTotal = totalBayar;
-        pgInvoice = String(pgData.reff_id || pgData.external_id || pgData.id_depo || orderId);
-        pgPaymentLink = pgData.checkout_url || pgData.invoice_url || null;
-        pgQrLink = pgData.qris_url || pgData.qr_url || (pgData.qris_string
-            ? `https://api.qrserver.com/v1/create-qr-code/?size=400x400&data=${encodeURIComponent(pgData.qris_string)}`
+        pgTotal = pgData.total_bayar || (amount + pgFee);
+        pgInvoice = String(pgData.trx_id);
+        pgPaymentLink = pgData.qr_url || pgData.qr_image_url || null;
+        pgQrLink = pgData.qr_image_url || pgData.qr_url || (pgData.qr_string
+            ? `https://api.qrserver.com/v1/create-qr-code/?size=400x400&data=${encodeURIComponent(pgData.qr_string)}`
             : null);
     } else {
         return fail(500, 'PG_UNKNOWN', 'Payment gateway tidak dikenali');
@@ -495,7 +493,7 @@ async function createGatewayOrder({ orderId, orderAccessToken, amount, profile, 
 
     const effectiveUniqueCode = pgProvider === 'dyqris'
         ? (pgData.actual_amount ? (pgData.actual_amount - amount) : 0)
-        : pgProvider === 'sekalipay'
+        : pgProvider === 'sekalipay' || pgProvider === 'fincloud'
             ? 0
             : (pgData.kode_unik !== undefined ? pgData.kode_unik : ((pgTotal || amount) - amount));
 
@@ -548,13 +546,6 @@ async function createGatewayOrder({ orderId, orderAccessToken, amount, profile, 
         if (dbError.code === '23505' && idempotencyKey) {
             const existing = await findExistingOrder(profile.id, idempotencyKey);
             if (existing) {
-                try {
-                    if (pgProvider !== 'sekalipay' && pgProvider !== 'dyqris') {
-                        await paymentGatewayService.cancelInvoice(pgInvoice);
-                    }
-                } catch (cancelErr) {
-                    logger.warn('mobile_duplicate_invoice_cancel_failed', { orderId, message: cancelErr.message });
-                }
                 return { status: 200, body: { success: true, idempotent: true, data: orderToResponse(existing) } };
             }
         }
@@ -571,7 +562,7 @@ async function createGatewayOrder({ orderId, orderAccessToken, amount, profile, 
                 access_token: orderAccessToken,
                 invoice: pgInvoice,
                 amount,
-                unique_code: uniqueCode,
+                unique_code: effectiveUniqueCode,
                 fee: pgFee,
                 total: pgTotal,
                 payment_code: 'QRIS',

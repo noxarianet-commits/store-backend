@@ -766,7 +766,7 @@ Content-Type: application/json
 | `topup_id` | Referensi top-up (`TOPUP-...`); pakai untuk cek status |
 | `qr_link` | URL gambar QR untuk dibayar |
 | `total` | Nominal yang harus dibayar (bisa termasuk kode unik/fee gateway) |
-| `pg_provider` | `dyqris`, `sekalipay`, atau `fincloud` (legacy) |
+| `pg_provider` | `dyqris`, `sekalipay`, atau `fincloud` |
 | `status` | Selalu `pending` saat dibuat |
 
 **Aturan**
@@ -1998,7 +1998,7 @@ Untuk replay order gateway, `data` juga berisi `invoice`, `unique_code`, `fee`,
 - Order saldo: saldo didebit dulu, order disimpan, lalu fulfillment vendor
   dijalankan async. Respons awal `PROCESSING`.
 - Order gateway: invoice dibuat di gateway aktif (`dyqris` default, `sekalipay`,
-  atau `fincloud` legacy), order disimpan `PENDING`.
+  atau `fincloud`), order disimpan `PENDING`.
 - `access_token` adalah token akses order (64 hex). Untuk endpoint mobile,
   kepemilikan cukup dibuktikan dengan JWT; token ini berguna jika memakai
   `X-Order-Token`.
@@ -2314,9 +2314,10 @@ Authorization: Bearer <app-token>
 
 - Order saldo: status di-claim ke `REFUND_PENDING`, saldo dikembalikan, lalu
   status menjadi `CANCELLED`.
-- Order gateway: untuk FinCloud legacy, invoice dibatalkan best-effort. Untuk
-  Dyqris/Sekalipay, backend tidak memanggil cancel API; order langsung ditandai
-  `CANCELLED` dan invoice akan kedaluwarsa sendiri.
+- Order gateway: untuk FinCloud, status deposit dicek dulu ke API; bila sudah
+  dibayar order diproses (respons `409 ORDER_NOT_CANCELLABLE`), bila belum order
+  ditandai `CANCELLED`. FinCloud/Dyqris/Sekalipay tidak punya cancel API yang
+  dipakai; invoice akan kedaluwarsa sendiri.
 - Jika refund gagal, respons `500 REFUND_FAILED`; order tetap `REFUND_PENDING`
   dan perlu penanganan CS.
 

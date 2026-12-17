@@ -111,7 +111,7 @@ class PaymentPollingService {
                         const statusRes = await paymentGatewayService.checkInvoiceStatus(tx.pg_invoice || tx.reference_id);
                         const s = statusRes.success && statusRes.data ? (statusRes.data.status || '').toUpperCase() : '';
                         if (s === 'PAID' || s === 'SUCCESS') isPaid = true;
-                        else if (s === 'EXPIRED' || s === 'CANCELLED') isExpired = true;
+                        else if (s === 'EXPIRED' || s === 'CANCELLED' || s === 'FAILED') isExpired = true;
                     } else {
                         // Unknown/missing provider: never assume FinCloud.
                         pollingLog.sampled(
@@ -287,27 +287,32 @@ class PaymentPollingService {
 
     /**
      * Proses polling untuk order FinCloud.
-     * Cek status via FinCloud API (/cek_status dengan external_id / reff_id).
+     * Cek status via GET /deposit/status/:trx_id (order.pg_invoice = trx_id FinCloud).
      */
     async _processFincloudOrder(order) {
-        const reffId = order.id || order.pg_invoice;
+        const orderId = order.id;
+        const trxId = order.pg_invoice;
+
+        if (!trxId) {
+            pollingLog.warn('fincloud_missing_trx_id', { orderId });
+            return;
+        }
 
         try {
-            // Cek status ke FinCloud API
-            const checkResult = await paymentGatewayService.checkInvoiceStatus(reffId);
-            
+            const checkResult = await paymentGatewayService.checkInvoiceStatus(trxId);
+
             if (!checkResult.success || !checkResult.data) {
                 return;
             }
 
             const apiStatus = String(checkResult.data.status || '').toLowerCase();
 
-            if (apiStatus === 'expired' || apiStatus === 'cancelled') {
-                pollingLog.info('fincloud_order_expired', { orderId: reffId, apiStatus });
+            if (apiStatus === 'expired' || apiStatus === 'cancelled' || apiStatus === 'canceled' || apiStatus === 'failed') {
+                pollingLog.info('fincloud_order_expired', { orderId, trxId, apiStatus });
                 await supabase
                     .from('orders')
                     .update({ status: 'CANCELLED', error_message: `Tagihan ${apiStatus} di FinCloud` })
-                    .eq('id', reffId)
+                    .eq('id', orderId)
                     .eq('status', 'PENDING');
                 return;
             }
@@ -317,41 +322,49 @@ class PaymentPollingService {
                 return;
             }
 
-            pollingLog.info('fincloud_order_paid', { orderId: reffId, apiStatus });
+            pollingLog.info('fincloud_order_paid', { orderId, trxId, apiStatus });
 
-            // Pastikan belum diproses secara bersamaan oleh webhook
+            // Pastikan belum diproses secara bersamaan oleh pemanggil lain
             const { data: currentOrder } = await supabase
                 .from('orders')
                 .select('*')
-                .eq('id', reffId)
+                .eq('id', orderId)
                 .single();
 
             if (!currentOrder) {
-                pollingLog.warn('fincloud_order_missing_after_paid', { orderId: reffId });
+                pollingLog.warn('fincloud_order_missing_after_paid', { orderId, trxId });
                 return;
             }
 
             if (currentOrder.status !== 'PENDING') {
-                pollingLog.debug('fincloud_order_already_processed', { orderId: reffId });
+                pollingLog.debug('fincloud_order_already_processed', { orderId });
                 return;
             }
+
+            const updatedDetails = {
+                ...(currentOrder.account_details || {}),
+                fincloud_trx_id: trxId,
+                ...(checkResult.data.rrn ? { rrn: checkResult.data.rrn } : {}),
+                ...(checkResult.data.total_bayar ? { pg_total_paid: checkResult.data.total_bayar } : {}),
+            };
 
             // ── Update pg_paid_at ────────────────────────────────────────
             await supabase
                 .from('orders')
-                .update({ pg_paid_at: new Date().toISOString() })
-                .eq('id', reffId);
+                .update({ pg_paid_at: new Date().toISOString(), account_details: updatedDetails })
+                .eq('id', orderId)
+                .eq('status', 'PENDING');
 
             // ── Buat transaksi ke Vendor (Sekalipay / Okeconnect) via Fulfillment Service ──────────
             const fulfillmentResult = await orderFulfillmentService.fulfillOrder(currentOrder);
 
             if (!fulfillmentResult.success && !fulfillmentResult.skipped) {
-                pollingLog.error('fincloud_fulfillment_failed', { orderId: reffId, message: fulfillmentResult.message });
+                pollingLog.error('fincloud_fulfillment_failed', { orderId, trxId, message: fulfillmentResult.message });
             } else if (fulfillmentResult.success && !fulfillmentResult.skipped) {
-                pollingLog.info('fincloud_order_fulfilled', { orderId: reffId });
+                pollingLog.info('fincloud_order_fulfilled', { orderId, trxId });
             }
         } catch (err) {
-            pollingLog.error('fincloud_order_process_failed', { orderId: reffId, error: err });
+            pollingLog.error('fincloud_order_process_failed', { orderId, trxId, error: err });
         }
     }
 

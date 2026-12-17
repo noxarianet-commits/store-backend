@@ -65,7 +65,7 @@ async function createTopup(req, res) {
             });
             if (!pgRes.success) throw new Error(pgRes.message || 'FinCloud createInvoice failed');
             pgInvoice = String(pgRes.data.trx_id);
-            qrLink = pgRes.data.qr_image_url || pgRes.data.qr_url || (pgRes.data.qr_string ? `https://api.qrserver.com/v1/create-qr-code/?size=400x400&data=${encodeURIComponent(pgRes.data.qr_string)}` : null);
+            qrLink = pgRes.data.qr_url || (pgRes.data.qr_string ? `https://api.qrserver.com/v1/create-qr-code/?size=400x400&data=${encodeURIComponent(pgRes.data.qr_string)}` : null);
             total = pgRes.data.total_bayar || (amount + (pgRes.data.fee || 0));
             pgExpiredAt = pgRes.data.expired_at ? new Date(pgRes.data.expired_at) : new Date(Date.now() + 30 * 60 * 1000);
         } else {

@@ -483,8 +483,8 @@ async function createGatewayOrder({ orderId, orderAccessToken, amount, profile, 
         pgFee = pgData.fee || 0;
         pgTotal = pgData.total_bayar || (amount + pgFee);
         pgInvoice = String(pgData.trx_id);
-        pgPaymentLink = pgData.qr_url || pgData.qr_image_url || null;
-        pgQrLink = pgData.qr_image_url || pgData.qr_url || (pgData.qr_string
+        pgPaymentLink = pgData.qr_url || null;
+        pgQrLink = pgData.qr_url || (pgData.qr_string
             ? `https://api.qrserver.com/v1/create-qr-code/?size=400x400&data=${encodeURIComponent(pgData.qr_string)}`
             : null);
     } else {

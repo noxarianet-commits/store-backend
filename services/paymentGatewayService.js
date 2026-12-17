@@ -342,7 +342,9 @@ class PaymentGatewayService {
             }
 
             const qrisString = d.qris_string || null;
-            const qrImageUrl = d.qr_image_url || d.qr_url || (qrisString
+            // FinCloud's `qr_image_url` endpoint returns 404 ("QR image unavailable")
+            // behind Cloudflare; `qr_url` serves the actual PNG directly.
+            const qrUrl = d.qr_url || (qrisString
                 ? `https://api.qrserver.com/v1/create-qr-code/?size=400x400&data=${encodeURIComponent(qrisString)}`
                 : null);
             const fee = Number(d.fee) || 0;
@@ -361,9 +363,10 @@ class PaymentGatewayService {
                     total_bayar: totalBayar,
                     qr_string: qrisString,
                     qris_string: qrisString,
-                    qr_url: d.qr_url || qrImageUrl,
-                    qr_image_url: qrImageUrl,
-                    qris_url: qrImageUrl,
+                    qr_url: qrUrl,
+                    // Alias: jangan pakai endpoint qr_image_url FinCloud (404).
+                    qr_image_url: qrUrl,
+                    qris_url: qrUrl,
                     checkout_url: null,
                     status: String(d.status || 'pending').toLowerCase(),
                     expired_at: parseFincloudDateTime(d.expired_at),

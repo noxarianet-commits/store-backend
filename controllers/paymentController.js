@@ -18,6 +18,7 @@ const orderStatusService = require('../services/orderStatusService');
 const { isAvailableForChannel } = require('../utils/channel');
 const { sanitizeAccountDetails } = require('../utils/orderPresenter');
 const { resolveOrderBasePrice } = require('../utils/orderCost');
+const flashSaleService = require('../services/flashSaleService');
 
 // ══════════════════════════════════════════════════════════════════════════
 // HELPERS
@@ -111,6 +112,9 @@ async function generateUniqueCode() {
 // ══════════════════════════════════════════════════════════════════════════
 
 async function createPayment(req, res) {
+    let flashReservationActive = false;
+    let pendingFlashOrderId = null;
+
     try {
         // 1. Cek status toko (buka/tutup)
         const { data: statusSetting, error: statusError } = await supabase
@@ -147,6 +151,7 @@ async function createPayment(req, res) {
             zone_id,
             provider_qty,
             payment_type = 'gateway',
+            flash_sale_item_id,
         } = req.body;
 
         // 2. Validasi input umum
@@ -276,11 +281,13 @@ async function createPayment(req, res) {
             return res.status(404).json({ error: 'Varian produk tidak ditemukan atau sedang tidak aktif' });
         }
 
-        // 4. Hitung harga server-side
+        // 4. Hitung harga server-side (harga normal dari product_variants,
+        //    atau harga Flash Sale live bila varian sedang promo).
         let expectedAmount = 0;
         const sellPrice = matchedVariant.sell_price || matchedVariant.price || 0;
+        const isOpenDenomVariant = Boolean(matchedVariant.provider_meta && matchedVariant.provider_meta.open_denom);
 
-        if (matchedVariant.provider_meta && matchedVariant.provider_meta.open_denom) {
+        if (isOpenDenomVariant) {
             if (!provider_qty || typeof provider_qty !== 'number' || provider_qty <= 0) {
                 return res.status(400).json({ error: 'Nominal (provider_qty) wajib diisi untuk produk ini' });
             }
@@ -295,8 +302,60 @@ async function createPayment(req, res) {
             expectedAmount = Math.ceil(sellPrice);
         }
 
+        let flashSale = null;
+        let flashSaleItemId = null;
+        let productPromo = null;
+        if (!isOpenDenomVariant) {
+            const explicitFlashItemId = flash_sale_item_id !== undefined && flash_sale_item_id !== null && String(flash_sale_item_id).trim() !== '';
+            if (explicitFlashItemId) {
+                const resolvedFlash = await flashSaleService.resolveCheckoutFlashItem({
+                    itemId: flash_sale_item_id,
+                    variantId: matchedVariant.id,
+                    normalPrice: sellPrice,
+                });
+                if (!resolvedFlash.ok) {
+                    return res.status(resolvedFlash.status || 409).json({
+                        error: resolvedFlash.message,
+                        code: resolvedFlash.code,
+                    });
+                }
+                flashSale = resolvedFlash;
+                expectedAmount = resolvedFlash.flashPrice;
+            } else {
+                const liveFlash = await flashSaleService.findActiveFlashItemForVariant({
+                    variantId: matchedVariant.id,
+                    normalPrice: sellPrice,
+                });
+                if (liveFlash) {
+                    flashSale = liveFlash;
+                    expectedAmount = liveFlash.flashPrice;
+                } else {
+                    // Prioritas kedua: Promo Semua Varian produk ini (tanpa
+                    // kuota, jadi tidak ada reservasi). base_price order tetap
+                    // modal normal, hanya harga jual yang memakai harga promo.
+                    const liveProductPromo = await flashSaleService.findActiveProductPromoForVariant({
+                        productId: dbProduct.id,
+                        variantId: matchedVariant.id,
+                        normalPrice: sellPrice,
+                        basePrice: matchedVariant.base_price,
+                    });
+                    if (liveProductPromo) {
+                        productPromo = liveProductPromo;
+                        expectedAmount = liveProductPromo.flashPrice;
+                    }
+                }
+            }
+            flashSaleItemId = flashSale?.item?.id || null;
+        }
+
         if (amount !== expectedAmount) {
-            logger.warn('order_price_mismatch', { expectedAmount, receivedAmount: amount });
+            logger.warn('order_price_mismatch', { expectedAmount, receivedAmount: amount, flashSale: Boolean(flashSale), productPromo: Boolean(productPromo) });
+            if (flashSale || productPromo) {
+                return res.status(409).json({
+                    error: 'Harga Flash Sale telah berubah. Silakan refresh halaman.',
+                    code: 'FLASH_SALE_PRICE_CHANGED',
+                });
+            }
             return res.status(400).json({ error: 'Terjadi ketidaksesuaian harga. Silakan refresh halaman.' });
         }
         if (expectedAmount < 1000) {
@@ -430,16 +489,51 @@ async function createPayment(req, res) {
         const orderAccessToken = generateOrderAccessToken();
         
         const variantIdForOrder = matchedVariant.vendor_variant_id || targetVariantId;
+
+        const releaseFlashReservation = async (reason) => {
+            if (!flashReservationActive) return;
+            flashReservationActive = false;
+            pendingFlashOrderId = null;
+            try {
+                await flashSaleService.releaseReservation(orderId, reason);
+            } catch (releaseErr) {
+                logger.warn('flash_sale_release_failed', {
+                    orderId,
+                    reason,
+                    message: releaseErr.message,
+                });
+            }
+        };
+
+        // Kunci kuota Flash Sale secara atomik SEBELUM saldo didebit / invoice
+        // gateway dibuat, supaya dua pembeli terakhir tidak bisa sama-sama lolos.
+        if (flashSale && flashSaleItemId) {
+            const reservation = await flashSaleService.reserveForOrder({
+                orderId,
+                itemId: flashSaleItemId,
+                flashPrice: flashSale.flashPrice,
+            });
+            if (!reservation.success) {
+                return res.status(reservation.status || 409).json({
+                    error: reservation.message || 'Kuota Flash Sale tidak tersedia. Silakan refresh halaman.',
+                    code: reservation.code || 'FLASH_SALE_UNAVAILABLE',
+                });
+            }
+            flashReservationActive = true;
+            pendingFlashOrderId = orderId;
+        }
         
         // --- BALANCE PAYMENT FLOW ---
         if (payment_type === 'balance') {
             if (!req.user || !req.user.id) {
+                await releaseFlashReservation('balance_login_required');
                 return res.status(401).json({ error: 'Harap login untuk menggunakan saldo' });
             }
             
             try {
                 await balanceService.debitBalance(req.user.id, amount, orderId, `Pembelian ${product_name || dbProduct.name}`);
             } catch (balErr) {
+                await releaseFlashReservation('balance_debit_failed');
                 return res.status(400).json({ error: balErr.message || 'Saldo tidak mencukupi atau terjadi kesalahan' });
             }
             
@@ -503,8 +597,14 @@ async function createPayment(req, res) {
                 logger.error('balance_order_insert_failed', { orderId, code: dbError.code });
                 // Refund balance
                 await balanceService.refundBalance(req.user.id, amount, orderId, 'Refund otomatis karena gagal simpan order');
+                await releaseFlashReservation('order_insert_failed');
                 return res.status(500).json({ error: 'Gagal menyimpan order' });
             }
+
+            // Order saldo sudah dibayar saat dibuat: kuota Flash Sale tetap
+            // terpakai (tidak dilepas walaupun order dibatalkan/refund).
+            flashReservationActive = false;
+            pendingFlashOrderId = null;
             
             // Ambil data terbaru untuk fulfillment
             const { data: latestOrder } = await supabase.from('orders').select('*').eq('id', orderId).single();
@@ -548,6 +648,7 @@ async function createPayment(req, res) {
                 }
             });
             if (!dyqrisResult.success) {
+                await releaseFlashReservation('gateway_create_failed');
                 return res.status(dyqrisResult.status || 502).json({ error: `Gagal membuat pembayaran Dyqris: ${dyqrisResult.message}` });
             }
             pgData = dyqrisResult.data;
@@ -572,6 +673,7 @@ async function createPayment(req, res) {
                 }
             });
             if (!sekalipayResult.success) {
+                await releaseFlashReservation('gateway_create_failed');
                 return res.status(sekalipayResult.status || 502).json({ error: `Gagal membuat pembayaran Sekalipay: ${sekalipayResult.message}` });
             }
             pgData = sekalipayResult.data;
@@ -586,6 +688,7 @@ async function createPayment(req, res) {
                 nominal: amount,
             });
             if (!pgResult.success) {
+                await releaseFlashReservation('gateway_create_failed');
                 return res.status(pgResult.status || 502).json({ error: `Gagal membuat pembayaran: ${pgResult.message}` });
             }
             pgData = pgResult.data;
@@ -595,6 +698,7 @@ async function createPayment(req, res) {
             pgPaymentLink = pgData.qr_url || null;
             pgQrLink = pgData.qr_url || (pgData.qr_string ? `https://api.qrserver.com/v1/create-qr-code/?size=400x400&data=${encodeURIComponent(pgData.qr_string)}` : null);
         } else {
+            await releaseFlashReservation('unknown_gateway');
             return res.status(500).json({ error: 'Payment gateway tidak dikenali' });
         }
 
@@ -688,8 +792,12 @@ async function createPayment(req, res) {
 
         if (dbError) {
             logger.error('gateway_order_insert_failed', { orderId, code: dbError.code });
+            await releaseFlashReservation('order_insert_failed');
             return res.status(500).json({ error: 'Gagal menyimpan order' });
         }
+
+        flashReservationActive = false;
+        pendingFlashOrderId = null;
 
         logger.info('order_created', { orderId, pgProvider, vendor: actualVendor });
 
@@ -712,6 +820,18 @@ async function createPayment(req, res) {
         });
     } catch (err) {
         logger.error('payment_create_failed', { error: err });
+        if (flashReservationActive && pendingFlashOrderId) {
+            try {
+                await flashSaleService.releaseReservation(pendingFlashOrderId, 'create_payment_exception');
+            } catch (releaseErr) {
+                logger.warn('flash_sale_release_exception', {
+                    orderId: pendingFlashOrderId,
+                    message: releaseErr.message,
+                });
+            }
+            flashReservationActive = false;
+            pendingFlashOrderId = null;
+        }
         return res.status(500).json({ error: 'Gagal membuat pembayaran' });
     }
 }
@@ -959,6 +1079,7 @@ async function cancelPayment(req, res) {
 
             if (latest && latest.status !== 'PENDING') {
                 if (latest.status === 'CANCELLED') {
+                    await flashSaleService.releaseReservationForOrder(order.id, 'cancelled_by_user');
                     return res.json({ success: true, message: 'Invoice berhasil dibatalkan' });
                 }
                 return res.status(409).json({
@@ -968,6 +1089,7 @@ async function cancelPayment(req, res) {
         }
 
         await supabase.from('orders').update({ status: 'CANCELLED' }).eq('id', order_id);
+        await flashSaleService.releaseReservationForOrder(order.id, 'cancelled_by_user');
         return res.json({ success: true, message: 'Invoice berhasil dibatalkan' });
     } catch (err) {
         logger.error('payment_cancel_failed', { orderId: req.body?.order_id, error: err });

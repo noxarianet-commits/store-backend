@@ -37,6 +37,8 @@ const ticketRoutes = require('./routes/ticketRoutes');
 const adminTicketRoutes = require('./routes/adminTicketRoutes');
 const mobileRoutes = require('./routes/mobileRoutes');
 const dailyReportRoutes = require('./routes/dailyReportRoutes');
+const flashSaleRoutes = require('./routes/flashSaleRoutes');
+const adminFlashSaleRoutes = require('./routes/adminFlashSaleRoutes');
 
 const verifyAdmin = require('./middleware/verifyAdmin');
 const verifyUser = require('./middleware/verifyUser');
@@ -125,6 +127,7 @@ app.use('/api/auth', authRoutes);
 app.use('/api/mobile', mobileRoutes);
 app.use('/api/balance', verifyUser, balanceRoutes);
 app.use('/api/tickets', ticketRoutes);
+app.use('/api/flash-sales', flashSaleRoutes);
 
 // ══════════════════════════════════════════════════════════════════════════
 // ROUTES — Protected (Admin)
@@ -133,6 +136,7 @@ app.use('/api/tickets', ticketRoutes);
 app.use('/api/admin/products', adminProductRoutes);
 app.use('/api/admin/tickets', adminTicketRoutes);
 app.use('/api/admin/reports/daily', dailyReportRoutes);
+app.use('/api/admin/flash-sales', adminFlashSaleRoutes);
 app.use('/api/orders', verifyAdmin, orderRoutes);
 app.use('/api/admin', adminRoutes);
 
@@ -180,6 +184,10 @@ if (cronEnabled) {
             await paymentPollingService.pollPendingTopups();
             await paymentPollingService.cancelExpiredOrders();
             await paymentPollingService.cancelExpiredTopups();
+            // Jaring pengaman kuota Flash Sale: lepas reservasi order yang
+            // batal/gagal sebelum dibayar tapi belum sempat dilepas.
+            const flashSaleService = require('./services/flashSaleService');
+            await flashSaleService.releaseStaleReservations();
             // pollProcessingOrders() is intentionally not called: it is a no-op.
         } catch (err) {
             logger.error('payment_cron_failed', { error: err });

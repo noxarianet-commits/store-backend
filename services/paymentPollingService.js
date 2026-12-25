@@ -9,6 +9,7 @@ const emailService = require('./emailService');
 const { logger } = require('../utils/logger');
 const { withReadRetry, isTransientError } = require('../utils/dbRetry');
 const { isRefundEligible, refundOrder } = require('../utils/refundPolicy');
+const flashSaleService = require('./flashSaleService');
 
 const pollingLog = logger.child({ job: 'payment-polling' });
 
@@ -309,11 +310,15 @@ class PaymentPollingService {
 
             if (apiStatus === 'expired' || apiStatus === 'cancelled' || apiStatus === 'canceled' || apiStatus === 'failed') {
                 pollingLog.info('fincloud_order_expired', { orderId, trxId, apiStatus });
-                await supabase
+                const { data: cancelledRows } = await supabase
                     .from('orders')
                     .update({ status: 'CANCELLED', error_message: `Tagihan ${apiStatus} di FinCloud` })
                     .eq('id', orderId)
-                    .eq('status', 'PENDING');
+                    .eq('status', 'PENDING')
+                    .select('id');
+                if (cancelledRows && cancelledRows.length > 0) {
+                    await flashSaleService.releaseReservationForOrder(orderId, 'gateway_expired');
+                }
                 return;
             }
 
@@ -474,7 +479,10 @@ class PaymentPollingService {
                     continue;
                 }
 
-                if (cancelledRows && cancelledRows.length > 0) cancelled++;
+                if (cancelledRows && cancelledRows.length > 0) {
+                    cancelled++;
+                    await flashSaleService.releaseReservationForOrder(order.id, 'expired_unpaid');
+                }
             }
 
             pollingLog.info('expired_orders_cancelled', { count: cancelled, refunded });

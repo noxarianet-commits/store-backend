@@ -190,6 +190,13 @@ async function update(req, res) {
             .update(req.body)
             .eq('id', id);
         if (error) throw error;
+
+        const nextStatus = String(req.body?.status || '').toUpperCase();
+        if (['CANCELLED', 'FAILED'].includes(nextStatus)) {
+            const flashSaleService = require('../services/flashSaleService');
+            await flashSaleService.releaseReservationForOrder(id, 'admin_status_update');
+        }
+
         res.json({ success: true });
     } catch (err) {
         res.status(500).json({ error: err.message });

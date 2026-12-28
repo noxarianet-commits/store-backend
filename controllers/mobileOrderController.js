@@ -4,6 +4,7 @@ const billService = require('../services/billService');
 const orderStatusService = require('../services/orderStatusService');
 const paymentPollingService = require('../services/paymentPollingService');
 const balanceService = require('../services/balanceService');
+const flashSaleService = require('../services/flashSaleService');
 const { logger } = require('../utils/logger');
 const { sanitizeAccountDetails } = require('../utils/orderPresenter');
 
@@ -205,6 +206,10 @@ async function cancel(req, res) {
                 .eq('id', order.id)
                 .eq('status', 'REFUND_PENDING');
 
+            // Order saldo sudah dibayar sehingga kuotanya tetap terpakai
+            // (releaseReservationForOrder melewatkan order berbayar).
+            await flashSaleService.releaseReservationForOrder(order.id, 'cancelled_by_user');
+
             return res.json({ success: true, message: 'Pesanan berhasil dibatalkan dan saldo dikembalikan.' });
         }
 
@@ -232,6 +237,7 @@ async function cancel(req, res) {
 
             if (latest && latest.status !== 'PENDING') {
                 if (latest.status === 'CANCELLED') {
+                    await flashSaleService.releaseReservationForOrder(order.id, 'cancelled_by_user');
                     return res.json({ success: true, message: 'Pesanan berhasil dibatalkan.' });
                 }
                 return res.status(409).json({
@@ -247,6 +253,8 @@ async function cancel(req, res) {
             .update({ status: 'CANCELLED', error_message: 'Dibatalkan oleh pengguna' })
             .eq('id', order.id)
             .eq('status', 'PENDING');
+
+        await flashSaleService.releaseReservationForOrder(order.id, 'cancelled_by_user');
 
         res.json({ success: true, message: 'Pesanan berhasil dibatalkan.' });
     } catch (err) {

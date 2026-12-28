@@ -6,6 +6,7 @@ const authController = require('../controllers/authController');
 const mobileCatalogController = require('../controllers/mobileCatalogController');
 const mobileOrderController = require('../controllers/mobileOrderController');
 const mobileBillController = require('../controllers/mobileBillController');
+const flashSaleController = require('../controllers/flashSaleController');
 const pushController = require('../controllers/pushController');
 const verifyAppUser = require('../middleware/verifyAppUser');
 const { emailKey, ipKey, rateLimitHandler, userKey } = require('../utils/rateLimit');
@@ -206,6 +207,8 @@ router.get('/home', mobileCatalogController.getHome);
 router.get('/products', mobileCatalogController.listProducts);
 router.get('/products/:id', mobileCatalogController.getProductById);
 router.post('/products/validate', mobileCatalogController.validateProduct);
+
+router.get('/flash-sales/active', flashSaleController.getActiveForApp);
 
 router.post('/bills/inquiry', billInquiryLimiter, mobileBillController.inquire);
 

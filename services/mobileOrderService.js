@@ -14,6 +14,7 @@ const { isMandatoryValidationEnabled } = require('../utils/settingFlags');
 const { generateOrderId, generateOrderAccessToken, generateUniqueCode } = require('../utils/orderIds');
 const { logger } = require('../utils/logger');
 const { resolveOrderBasePrice } = require('../utils/orderCost');
+const flashSaleService = require('./flashSaleService');
 
 /**
  * Mobile prepaid order service.
@@ -237,6 +238,72 @@ function computeAmount(matchedVariant, providerQty) {
     }
 
     return { amount: Math.ceil(sellPrice) };
+}
+
+/**
+ * Harga Flash Sale untuk checkout aplikasi, dengan prioritas yang sama
+ * seperti web: item Flash Sale per varian (dengan kuota) lebih dulu, lalu
+ * Promo Semua Varian produk (tanpa kuota). Varian open denom tidak pernah
+ * kena promo. Mengembalikan {} bila tidak ada promo live yang valid.
+ * `base_price` order tetap modal normal — harga promo hanya harga jual.
+ */
+async function resolveFlashPricing({ dbProduct, matchedVariant, openDenom, flashSaleItemId }) {
+    if (openDenom) return {};
+
+    const normalPrice = Number(matchedVariant.sell_price || matchedVariant.price || 0);
+    if (!(normalPrice > 0) || !matchedVariant.id) return {};
+
+    const explicitItemId = flashSaleItemId !== undefined && flashSaleItemId !== null && String(flashSaleItemId).trim() !== ''
+        ? flashSaleItemId
+        : null;
+
+    if (explicitItemId) {
+        const resolved = await flashSaleService.resolveCheckoutFlashItem({
+            itemId: explicitItemId,
+            variantId: matchedVariant.id,
+            normalPrice,
+        });
+        if (!resolved.ok) {
+            return {
+                error: fail(resolved.status || 409, resolved.code || 'FLASH_SALE_UNAVAILABLE', resolved.message || 'Item Flash Sale tidak tersedia lagi. Silakan refresh halaman.'),
+            };
+        }
+        return {
+            kind: 'variant',
+            flashPrice: resolved.flashPrice,
+            flashSaleItem: resolved.item,
+            flashSaleItemId: resolved.item?.id ?? explicitItemId,
+        };
+    }
+
+    const liveFlash = await flashSaleService.findActiveFlashItemForVariant({
+        variantId: matchedVariant.id,
+        normalPrice,
+    });
+    if (liveFlash) {
+        return {
+            kind: 'variant',
+            flashPrice: liveFlash.flashPrice,
+            flashSaleItem: liveFlash.item,
+            flashSaleItemId: liveFlash.item?.id ?? null,
+        };
+    }
+
+    const liveProductPromo = await flashSaleService.findActiveProductPromoForVariant({
+        productId: dbProduct?.id,
+        variantId: matchedVariant.id,
+        normalPrice,
+        basePrice: matchedVariant.base_price,
+    });
+    if (liveProductPromo) {
+        return {
+            kind: 'product',
+            flashPrice: liveProductPromo.flashPrice,
+            productPromo: liveProductPromo.promo,
+        };
+    }
+
+    return {};
 }
 
 async function checkVendorAvailability({ adapter, actualVendor, matchedVariant, targetVariantId, providerQty, amount }) {
@@ -577,6 +644,26 @@ async function createGatewayOrder({ orderId, orderAccessToken, amount, profile, 
 }
 
 async function createPrepaidOrder({ user, input = {}, idempotencyKey }) {
+    // Status reservasi kuota Flash Sale per varian, dipakai untuk melepas
+    // reservasi bila order gagal dibuat sebelum tersimpan (sama seperti web).
+    let flashReservationActive = false;
+    let reservedFlashOrderId = null;
+    const releaseFlashReservation = async (reason) => {
+        if (!flashReservationActive || !reservedFlashOrderId) return;
+        flashReservationActive = false;
+        const orderIdToRelease = reservedFlashOrderId;
+        reservedFlashOrderId = null;
+        try {
+            await flashSaleService.releaseReservation(orderIdToRelease, reason);
+        } catch (releaseErr) {
+            logger.warn('mobile_flash_sale_release_failed', {
+                orderId: orderIdToRelease,
+                reason,
+                message: releaseErr.message,
+            });
+        }
+    };
+
     try {
         // 1. Shop status
         const { data: statusSetting, error: statusError } = await supabase
@@ -624,13 +711,26 @@ async function createPrepaidOrder({ user, input = {}, idempotencyKey }) {
             return fail(400, 'TARGET_REQUIRED', 'Target / User ID wajib diisi.');
         }
 
-        // 5. Server-side amount
+        // 5. Server-side amount (harga normal, lalu Flash Sale live bila ada)
         const amountResult = computeAmount(matchedVariant, targetInfo.providerQty);
         if (amountResult.error) return amountResult.error;
-        const amount = amountResult.amount;
+        let amount = amountResult.amount;
 
         if (amount < 1000) {
             return fail(400, 'AMOUNT_TOO_LOW', 'Minimal pembayaran Rp 1.000');
+        }
+
+        const isOpenDenomVariant = Boolean(matchedVariant.provider_meta?.open_denom);
+        const flashSaleItemIdInput = input.flash_sale_item_id ?? input.flashSaleItemId ?? null;
+        const flashPricing = await resolveFlashPricing({
+            dbProduct,
+            matchedVariant,
+            openDenom: isOpenDenomVariant,
+            flashSaleItemId: flashSaleItemIdInput,
+        });
+        if (flashPricing.error) return flashPricing.error;
+        if (Number.isFinite(flashPricing.flashPrice)) {
+            amount = flashPricing.flashPrice;
         }
 
         // 6. Vendor availability
@@ -681,6 +781,22 @@ async function createPrepaidOrder({ user, input = {}, idempotencyKey }) {
         const variantIdForOrder = matchedVariant.vendor_variant_id || targetVariantId;
         const paymentType = input.payment_type === 'gateway' ? 'gateway' : 'balance';
 
+        // Kunci kuota Flash Sale per varian secara atomik SEBELUM saldo
+        // didebit / invoice gateway dibuat. Promo Semua Varian tidak punya
+        // kuota sehingga tidak ada reservasi untuk mode itu.
+        if (flashPricing.kind === 'variant' && flashPricing.flashSaleItemId) {
+            const reservation = await flashSaleService.reserveForOrder({
+                orderId,
+                itemId: flashPricing.flashSaleItemId,
+                flashPrice: amount,
+            });
+            if (!reservation.success) {
+                return fail(reservation.status || 409, reservation.code || 'FLASH_SALE_UNAVAILABLE', reservation.message || 'Kuota Flash Sale tidak tersedia. Silakan refresh halaman.');
+            }
+            flashReservationActive = true;
+            reservedFlashOrderId = orderId;
+        }
+
         // 8. Balance flow
         if (paymentType === 'balance') {
             try {
@@ -691,6 +807,7 @@ async function createPrepaidOrder({ user, input = {}, idempotencyKey }) {
                     `Pembelian ${dbProduct.name}`
                 );
             } catch (balErr) {
+                await releaseFlashReservation('balance_debit_failed');
                 return fail(400, 'INSUFFICIENT_BALANCE', balErr.message || 'Saldo tidak mencukupi atau terjadi kesalahan');
             }
 
@@ -722,6 +839,7 @@ async function createPrepaidOrder({ user, input = {}, idempotencyKey }) {
             }]);
 
             if (dbError) {
+                await releaseFlashReservation('order_insert_failed');
                 logger.error('mobile_balance_order_insert_failed', { orderId, code: dbError.code });
 
                 try {
@@ -778,7 +896,7 @@ async function createPrepaidOrder({ user, input = {}, idempotencyKey }) {
         }
 
         // 9. Gateway flow
-        return await createGatewayOrder({
+        const gatewayResult = await createGatewayOrder({
             orderId,
             orderAccessToken,
             amount,
@@ -795,7 +913,13 @@ async function createPrepaidOrder({ user, input = {}, idempotencyKey }) {
                 provider_qty: targetInfo.providerQty,
             },
         });
+
+        if (gatewayResult.status >= 400 || gatewayResult.body?.idempotent) {
+            await releaseFlashReservation('gateway_create_failed');
+        }
+        return gatewayResult;
     } catch (err) {
+        await releaseFlashReservation('order_create_exception');
         logger.error('mobile_order_create_failed', { error: err });
         return fail(500, 'ORDER_CREATE_FAILED', 'Gagal membuat pembayaran');
     }
@@ -811,5 +935,6 @@ module.exports = {
         buildNote,
         buildAccountDetails,
         validateAccount,
+        resolveFlashPricing,
     },
 };

@@ -52,21 +52,36 @@ function parseDate(value, label) {
 }
 
 /**
- * Flash Sale hanya berlaku untuk produk prepaid channel web dengan varian
- * harga tetap. Varian open denom tidak bisa diberi harga flash karena nominal
- * yang dibayar mengikuti input pembeli.
+ * Flash Sale hanya berlaku untuk produk prepaid dengan varian harga tetap.
+ * Varian open denom tidak bisa diberi harga flash karena nominal yang
+ * dibayar mengikuti input pembeli.
+ *
+ * Sesi Flash Sale bersifat lintas channel: promo yang dibuat admin berlaku
+ * di storefront mana pun produknya dijual. Parameter `channel` bila diisi
+ * membatasi ke satu channel ('web' | 'app'); tanpa channel, produk cukup
+ * tersedia di salah satu channel. Checkout tiap channel tetap menolak
+ * produk yang tidak tersedia di channelnya sendiri.
  */
-function isEligibleFlashSaleTarget(product, variant) {
+function isEligibleFlashSaleTarget(product, variant, channel = null) {
     if (!product || !variant) return false;
     if (product.is_active === false) return false;
     if ((product.product_type || 'prepaid') === 'postpaid') return false;
-    if (!isAvailableForChannel(product, 'web')) return false;
+    if (channel) {
+        if (!isAvailableForChannel(product, channel)) return false;
+    } else if (!isAvailableForChannel(product, 'web') && !isAvailableForChannel(product, 'app')) {
+        return false;
+    }
     if (variant.is_active === false || variant.is_hidden === true) return false;
     if (variant.provider_meta && variant.provider_meta.open_denom) return false;
 
     const normalPrice = Number(variant.sell_price ?? variant.price ?? 0);
     if (!Number.isFinite(normalPrice) || normalPrice <= 0) return false;
     return true;
+}
+
+function normalizeFlashChannel(channel) {
+    const value = String(channel || 'web').trim().toLowerCase();
+    return value === 'app' ? 'app' : 'web';
 }
 
 function getVariantNormalPrice(variant) {
@@ -538,7 +553,19 @@ async function ensureNoScheduleConflicts(session) {
 // PUBLIC
 // ══════════════════════════════════════════════════════════════════════════
 
-async function listActiveSessions(now = new Date()) {
+async function listActiveSessions(channelOrOptions = 'web', nowArg = null) {
+    // Bentuk lama listActiveSessions(Date) tetap diterima sebagai channel web.
+    let channel = 'web';
+    let now = nowArg instanceof Date ? nowArg : new Date();
+    if (channelOrOptions instanceof Date) {
+        now = channelOrOptions;
+    } else if (channelOrOptions && typeof channelOrOptions === 'object') {
+        channel = channelOrOptions.channel || 'web';
+        if (channelOrOptions.now instanceof Date) now = channelOrOptions.now;
+    } else if (typeof channelOrOptions === 'string') {
+        channel = channelOrOptions;
+    }
+    channel = normalizeFlashChannel(channel);
     const nowIso = now.toISOString();
 
     const { data: sessions, error } = await supabase
@@ -558,10 +585,10 @@ async function listActiveSessions(now = new Date()) {
     const promos = await fetchSessionProductPromos(sessionIds);
     if (items.length === 0 && promos.length === 0) return [];
 
-    // Catalog publik sudah difilter untuk channel web (produk aktif, prepaid)
-    // dan di-cache. Peta ini dipakai untuk memvalidasi kelayakan item + harga
-    // normal yang selalu dibaca live dari product_variants.sell_price.
-    const catalog = await getActiveCatalog('web');
+    // Catalog publik sudah difilter per channel yang diminta (produk aktif,
+    // prepaid) dan di-cache. Peta ini dipakai untuk memvalidasi kelayakan
+    // item + harga normal yang selalu dibaca live dari product_variants.sell_price.
+    const catalog = await getActiveCatalog(channel);
     const productMap = new Map();
     const variantMap = new Map();
 
@@ -577,7 +604,7 @@ async function listActiveSessions(now = new Date()) {
         const product = productMap.get(String(item.product_id));
         const variant = variantMap.get(String(item.variant_id));
         if (!product || !variant) continue;
-        if (!isEligibleFlashSaleTarget(product, variant)) continue;
+        if (!isEligibleFlashSaleTarget(product, variant, channel)) continue;
 
         const normalPrice = getVariantNormalPrice(variant);
         if (!(Number(item.flash_price) >= MIN_FLASH_PRICE && Number(item.flash_price) < normalPrice)) continue;
@@ -599,6 +626,7 @@ async function listActiveSessions(now = new Date()) {
         for (const promo of promos) {
             const product = promoProductMap.get(String(promo.product_id));
             if (!product) continue;
+            if (!isAvailableForChannel(product, channel)) continue;
             const mapped = mapProductPromo(
                 promo,
                 product,
@@ -1312,9 +1340,10 @@ async function getProductPromoRow(promoId) {
 }
 
 function assertProductPromoEligible(product) {
-    if (product.is_active === false || (product.product_type || 'prepaid') === 'postpaid' || !isAvailableForChannel(product, 'web')) {
+    const availableSomewhere = isAvailableForChannel(product, 'web') || isAvailableForChannel(product, 'app');
+    if (product.is_active === false || (product.product_type || 'prepaid') === 'postpaid' || !availableSomewhere) {
         throw new FlashSaleError(
-            'Promo produk hanya untuk produk prepaid channel web yang aktif.',
+            'Promo produk hanya untuk produk prepaid yang aktif.',
             { status: 400, code: 'INELIGIBLE_PRODUCT' }
         );
     }
@@ -1491,7 +1520,7 @@ async function addItem(sessionId, payload = {}) {
 
     if (!isEligibleFlashSaleTarget(product, variant)) {
         throw new FlashSaleError(
-            'Flash Sale hanya untuk produk prepaid channel web dengan varian harga tetap dan harga normal di atas 0.',
+            'Flash Sale hanya untuk produk prepaid dengan varian harga tetap dan harga normal di atas 0.',
             { status: 400, code: 'INELIGIBLE_PRODUCT' }
         );
     }
@@ -1681,5 +1710,6 @@ module.exports = {
         computeFlashPriceFromMarkup,
         getVariantBasePrice,
         getVariantNormalPrice,
+        normalizeFlashChannel,
     },
 };

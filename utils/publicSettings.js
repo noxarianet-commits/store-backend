@@ -15,6 +15,8 @@ const PUBLIC_SETTING_KEYS = new Set([
     'payment_gateway',
     'mandatory_validation',
     'mandatory_validation_web',
+    'active_theme',
+    'theme_greeting_texts',
 ]);
 
 /**

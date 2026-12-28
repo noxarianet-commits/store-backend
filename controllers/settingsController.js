@@ -2,6 +2,7 @@ const supabase = require('../supabase');
 const cacheService = require('../services/cacheService');
 const { buildPublicSettings } = require('../utils/publicSettings');
 const { normalizeMobileAppConfig } = require('../utils/mobileAppConfig');
+const { normalizeThemeId, sanitizeThemeGreetingTexts, DEFAULT_THEME_ID } = require('../utils/themePresets');
 const { logger } = require('../utils/logger');
 
 const PUBLIC_SETTINGS_DEFAULTS = {
@@ -10,6 +11,8 @@ const PUBLIC_SETTINGS_DEFAULTS = {
     mandatory_validation: true,
     // null = belum ada override, channel web ikut saklar master.
     mandatory_validation_web: null,
+    active_theme: DEFAULT_THEME_ID,
+    theme_greeting_texts: {},
 };
 
 /**
@@ -88,6 +91,24 @@ async function update(req, res) {
                 return res.status(400).json({ error: normalized.error });
             }
             value = normalized.config;
+        }
+
+        // Tema hanya boleh salah satu preset yang dikenal frontend.
+        if (key === 'active_theme') {
+            const normalizedTheme = normalizeThemeId(value);
+            if (!normalizedTheme) {
+                return res.status(400).json({ error: 'Tema tidak dikenal' });
+            }
+            value = normalizedTheme;
+        }
+
+        // Teks ucapan custom per tema: objek { [presetId]: string }.
+        if (key === 'theme_greeting_texts') {
+            const normalizedGreetings = sanitizeThemeGreetingTexts(value);
+            if (normalizedGreetings.error) {
+                return res.status(400).json({ error: normalizedGreetings.error });
+            }
+            value = normalizedGreetings.greetings;
         }
 
         const { error } = await supabase

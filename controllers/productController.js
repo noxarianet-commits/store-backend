@@ -1,7 +1,7 @@
 const supabase = require('../supabase');
 const vendorRegistry = require('../services/vendors/vendorRegistry');
 const cacheService = require('../services/cacheService');
-const { getActiveCatalog, PUBLIC_PRODUCT_SELECT } = require('../services/catalogService');
+const { getActiveCatalog, PUBLIC_PRODUCT_SELECT, fillCappedProductVariants } = require('../services/catalogService');
 const { groupProducts, buildMultiServerProduct, getCanonicalKey } = require('../utils/productGrouping');
 const { normalizePhoneNumber } = require('../utils/phoneUtils');
 const { findProductByAnyId, findVariantByPublicId, findVariantInProduct } = require('../utils/productLookup');
@@ -46,6 +46,7 @@ async function list(req, res) {
 
         const { data, error, count } = await query;
         if (error) throw error;
+        await fillCappedProductVariants(data || []);
 
         // If vendor filter is specified, return raw public products for that vendor
         if (vendor && vendor !== 'all') {
@@ -140,6 +141,7 @@ async function getById(req, res) {
             (channel === 'web' && primary.product_type === 'postpaid')) {
             return res.status(404).json({ error: 'Produk tidak ditemukan' });
         }
+        await fillCappedProductVariants([primary]);
 
         // 2. Find peer products from the cached public catalog. This replaces
         // an unbounded per-request query that fetched every variant in the

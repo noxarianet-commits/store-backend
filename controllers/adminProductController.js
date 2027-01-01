@@ -1,6 +1,7 @@
 const supabase = require('../supabase');
 const vendorRegistry = require('../services/vendors/vendorRegistry');
 const productSyncService = require('../services/productSyncService');
+const { fillCappedProductVariants } = require('../services/catalogService');
 const cacheService = require('../services/cacheService');
 const { toBigIntId } = require('../utils/dbIds');
 const { normalizeChannels } = require('../utils/channel');
@@ -95,6 +96,7 @@ async function getProducts(req, res) {
 
         const { data, error } = await query;
         if (error) throw error;
+        await fillCappedProductVariants(data || []);
 
         // Normalize variants array for admin view
         const normalized = (data || []).map(p => ({
@@ -297,6 +299,7 @@ async function getFeatured(req, res) {
             .order('name', { ascending: true });
 
         if (error) throw error;
+        await fillCappedProductVariants(data || []);
         res.json(data || []);
     } catch (err) {
         res.status(500).json({ error: err.message });
@@ -319,6 +322,8 @@ async function getFeaturedOptions(req, res) {
             .order('name', { ascending: true });
 
         if (error) throw error;
+
+        await fillCappedProductVariants(data || []);
 
         const normalized = (data || []).map(product => ({
             id: product.id,

@@ -1,6 +1,7 @@
 const supabase = require('../supabase');
 const cacheService = require('./cacheService');
 const { filterProductsForChannel } = require('../utils/channel');
+const { logger } = require('../utils/logger');
 
 /**
  * Public product columns only. Admin-only fields such as base_price and
@@ -24,6 +25,49 @@ const PUBLIC_PRODUCT_SELECT = [
     'product_variants(id, product_id, vendor_variant_id, name, sell_price, stock, order_process, required_fields, validation, provider_meta, note, is_hidden, is_active, metadata)',
 ].join(',');
 
+// PostgREST caps embedded rows (1000 per product here), which silently
+// truncates catalogs with more variants (e.g. a 3.640-SKU Melo product).
+// Products hitting the cap get their full variant list re-fetched directly.
+const EMBEDDED_VARIANT_CAP = 1000;
+
+async function fillCappedProductVariants(products) {
+    const rows = Array.isArray(products) ? products : (products ? [products] : []);
+
+    for (const product of rows) {
+        const embedded = product?.product_variants;
+        if (!Array.isArray(embedded) || embedded.length < EMBEDDED_VARIANT_CAP) continue;
+
+        const fetched = [];
+        let from = 0;
+        let hasMore = true;
+        while (hasMore) {
+            const { data, error } = await supabase
+                .from('product_variants')
+                .select('*')
+                .eq('product_id', product.id)
+                .range(from, from + EMBEDDED_VARIANT_CAP - 1);
+            if (error) {
+                logger.warn('capped_variants_refetch_failed', {
+                    productId: product.id,
+                    code: error.code,
+                    message: error.message,
+                });
+                break;
+            }
+            if (!data || data.length === 0) break;
+            fetched.push(...data);
+            hasMore = data.length === EMBEDDED_VARIANT_CAP;
+            from += EMBEDDED_VARIANT_CAP;
+        }
+
+        if (fetched.length > embedded.length) {
+            product.product_variants = fetched;
+        }
+    }
+
+    return products;
+}
+
 async function fetchActiveCatalog() {
     const { data, error } = await supabase
         .from('products')
@@ -33,7 +77,9 @@ async function fetchActiveCatalog() {
         .order('name', { ascending: true });
 
     if (error) throw error;
-    return data || [];
+    const products = data || [];
+    await fillCappedProductVariants(products);
+    return products;
 }
 
 /**
@@ -65,4 +111,10 @@ async function getActiveCatalog(channel) {
         : filtered;
 }
 
-module.exports = { getActiveCatalog, fetchActiveCatalog, PUBLIC_PRODUCT_SELECT };
+module.exports = {
+    getActiveCatalog,
+    fetchActiveCatalog,
+    fillCappedProductVariants,
+    EMBEDDED_VARIANT_CAP,
+    PUBLIC_PRODUCT_SELECT,
+};

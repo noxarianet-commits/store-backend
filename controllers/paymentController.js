@@ -8,7 +8,7 @@ const vendorRegistry = require('../services/vendors/vendorRegistry');
 const cacheService = require('../services/cacheService');
 const balanceService = require('../services/balanceService');
 const orderFulfillmentService = require('../services/orderFulfillmentService');
-const { findProductByAnyId, findProductByExternalId, findVariantByPublicId } = require('../utils/productLookup');
+const { findProductByAnyId, findProductByExternalId, findVariantByPublicId, resolveCheckoutVariant } = require('../utils/productLookup');
 const { withReadRetry, isTransientError } = require('../utils/dbRetry');
 const { logger } = require('../utils/logger');
 const { normalizePhoneNumber, normalizeNotePhoneNumber } = require('../utils/phoneUtils');
@@ -251,34 +251,44 @@ async function createPayment(req, res) {
             return res.status(400).json({ error: 'Produk tagihan hanya dapat dibeli melalui aplikasi.' });
         }
 
+        // Cari varian yang cocok. Embedded product_variants dari PostgREST
+        // dibatasi 1000 baris, jadi produk besar (mis. DANA Melo 3.640 SKU)
+        // di-resolve lewat query langsung; bila varian milik produk lain
+        // (state klien lama/product_id mismatch), pakai produk pemiliknya.
+        const resolvedVariant = await resolveCheckoutVariant(supabase, dbProduct, {
+            variantId: targetVariantId,
+            sku,
+            variantName: variant_name,
+        });
+        if (resolvedVariant.error) {
+            logger.error('order_variant_resolve_failed', {
+                productId: product_id,
+                code: resolvedVariant.error.code,
+            });
+            return res.status(500).json({ error: 'Gagal memuat varian produk' });
+        }
+
+        if (resolvedVariant.product && String(resolvedVariant.product.id) !== String(dbProduct.id)) {
+            const fallbackProduct = resolvedVariant.product;
+            if (fallbackProduct.is_active === false || !isAvailableForChannel(fallbackProduct, 'web')) {
+                return res.status(404).json({ error: 'Produk tidak ditemukan atau sedang tidak aktif' });
+            }
+            if (fallbackProduct.product_type === 'postpaid') {
+                return res.status(400).json({ error: 'Produk tagihan hanya dapat dibeli melalui aplikasi.' });
+            }
+            dbProduct = fallbackProduct;
+        }
+
+        const matchedVariant = resolvedVariant.variant;
+        if (!matchedVariant || matchedVariant.is_active === false || matchedVariant.is_hidden === true) {
+            return res.status(404).json({ error: 'Varian produk tidak ditemukan atau sedang tidak aktif' });
+        }
+
         // Tentukan vendor sebenarnya dari produk di database
         const actualVendor = dbProduct.vendor || vendor || 'sekalipay';
         const adapter = vendorRegistry.get(actualVendor);
         if (!adapter) {
             return res.status(400).json({ error: `Vendor '${actualVendor}' tidak didukung di sistem` });
-        }
-
-        // Cari variant yang cocok di product_variants (atau fallback ke variants JSONB)
-        let matchedVariant = null;
-        if (dbProduct.product_variants && dbProduct.product_variants.length > 0) {
-            matchedVariant = dbProduct.product_variants.find(v =>
-                String(v.vendor_variant_id) === targetVariantId ||
-                String(v.id) === targetVariantId ||
-                String(v.metadata?.sku) === targetVariantId ||
-                (sku && (String(v.metadata?.sku) === String(sku) || String(v.vendor_variant_id) === String(sku))) ||
-                (variant_name && v.name === variant_name)
-            );
-        } else if (Array.isArray(dbProduct.variants)) {
-            matchedVariant = dbProduct.variants.find(v =>
-                String(v.id) === targetVariantId ||
-                String(v.sku) === targetVariantId ||
-                String(v.vendor_variant_id) === targetVariantId ||
-                (variant_name && v.name === variant_name)
-            );
-        }
-
-        if (!matchedVariant || matchedVariant.is_active === false || matchedVariant.is_hidden === true) {
-            return res.status(404).json({ error: 'Varian produk tidak ditemukan atau sedang tidak aktif' });
         }
 
         // 4. Hitung harga server-side (harga normal dari product_variants,

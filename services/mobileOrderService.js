@@ -7,7 +7,7 @@ const cacheService = require('./cacheService');
 const balanceService = require('./balanceService');
 const orderFulfillmentService = require('./orderFulfillmentService');
 const { getActivePaymentGateway } = require('./paymentSettings');
-const { findProductByAnyId, findProductByExternalId, findVariantByPublicId } = require('../utils/productLookup');
+const { findProductByAnyId, findProductByExternalId, findVariantByPublicId, resolveCheckoutVariant } = require('../utils/productLookup');
 const { normalizePhoneNumber, normalizeNotePhoneNumber } = require('../utils/phoneUtils');
 const { isAvailableForChannel } = require('../utils/channel');
 const { isMandatoryValidationEnabled } = require('../utils/settingFlags');
@@ -190,32 +190,41 @@ async function resolveProductAndVariant(input) {
         return { error: fail(400, 'USE_BILL_FLOW', 'Produk tagihan harus dibuat melalui alur inquiry tagihan') };
     }
 
+    // Sama seperti web: embedded variants PostgREST dicap 1000 baris, jadi
+    // resolve lewat query langsung + fallback ke produk pemilik varian.
+    const resolvedVariant = await resolveCheckoutVariant(supabase, dbProduct, {
+        variantId: targetVariantId,
+        sku,
+        variantName: variant_name,
+    });
+    if (resolvedVariant.error) {
+        logger.error('mobile_order_variant_resolve_failed', { code: resolvedVariant.error.code });
+        return { error: fail(500, 'VARIANT_LOOKUP_FAILED', 'Gagal memuat varian produk') };
+    }
+
+    if (resolvedVariant.product && String(resolvedVariant.product.id) !== String(dbProduct.id)) {
+        const fallbackProduct = resolvedVariant.product;
+        if (fallbackProduct.is_active === false) {
+            return { error: fail(404, 'PRODUCT_NOT_FOUND', 'Produk tidak ditemukan atau sedang tidak aktif') };
+        }
+        if (!isAvailableForChannel(fallbackProduct, 'app')) {
+            return { error: fail(404, 'PRODUCT_NOT_AVAILABLE', 'Produk tidak tersedia di aplikasi') };
+        }
+        if (fallbackProduct.product_type === 'postpaid') {
+            return { error: fail(400, 'USE_BILL_FLOW', 'Produk tagihan harus dibuat melalui alur inquiry tagihan') };
+        }
+        dbProduct = fallbackProduct;
+    }
+
+    const matchedVariant = resolvedVariant.variant;
+    if (!matchedVariant || matchedVariant.is_active === false || matchedVariant.is_hidden === true) {
+        return { error: fail(404, 'VARIANT_NOT_FOUND', 'Varian produk tidak ditemukan atau sedang tidak aktif') };
+    }
+
     const actualVendor = dbProduct.vendor || input.vendor || 'sekalipay';
     const adapter = vendorRegistry.get(actualVendor);
     if (!adapter) {
         return { error: fail(400, 'VENDOR_UNSUPPORTED', `Vendor '${actualVendor}' tidak didukung`) };
-    }
-
-    let matchedVariant = null;
-    if (dbProduct.product_variants && dbProduct.product_variants.length > 0) {
-        matchedVariant = dbProduct.product_variants.find(v =>
-            String(v.vendor_variant_id) === targetVariantId ||
-            String(v.id) === targetVariantId ||
-            String(v.metadata?.sku) === targetVariantId ||
-            (sku && (String(v.metadata?.sku) === String(sku) || String(v.vendor_variant_id) === String(sku))) ||
-            (variant_name && v.name === variant_name)
-        );
-    } else if (Array.isArray(dbProduct.variants)) {
-        matchedVariant = dbProduct.variants.find(v =>
-            String(v.id) === targetVariantId ||
-            String(v.sku) === targetVariantId ||
-            String(v.vendor_variant_id) === targetVariantId ||
-            (variant_name && v.name === variant_name)
-        );
-    }
-
-    if (!matchedVariant || matchedVariant.is_active === false || matchedVariant.is_hidden === true) {
-        return { error: fail(404, 'VARIANT_NOT_FOUND', 'Varian produk tidak ditemukan atau sedang tidak aktif') };
     }
 
     return { dbProduct, matchedVariant, actualVendor, adapter, targetVariantId };

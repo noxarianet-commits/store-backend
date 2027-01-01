@@ -117,9 +117,84 @@ async function findVariantInProduct(db, productId, variantId, columns) {
     );
 }
 
+/**
+ * Resolve the variant a checkout is buying, without trusting the embedded
+ * `product_variants` list: PostgREST caps embedded rows (1000), which
+ * silently truncates large catalogs (e.g. a 3.640-SKU Melo product), so a
+ * variant past the cap would look "not found" even for a correct product.
+ *
+ * Order: embedded hit → direct lookup inside the resolved product →
+ * global lookup by variant id, resolving the variant's real product when
+ * the caller sent a different product (stale client state, server switch).
+ *
+ * @returns {Promise<{product: object|null, variant: object|null, error?: object}>}
+ *   `product` is the product that actually owns the variant when the
+ *   global fallback had to switch products; callers must re-run their
+ *   product guards (active/channel/postpaid) when it differs.
+ */
+async function resolveCheckoutVariant(db, product, { variantId, sku, variantName } = {}) {
+    const target = String(variantId || sku || '').trim();
+    const skuKey = String(sku || '').trim();
+
+    const matchesTarget = (v) => {
+        if (!v) return false;
+        if (target && (
+            String(v.vendor_variant_id ?? '') === target ||
+            String(v.id ?? '') === target ||
+            String(v.metadata?.sku ?? '') === target
+        )) return true;
+        if (skuKey && (
+            String(v.metadata?.sku ?? '') === skuKey ||
+            String(v.vendor_variant_id ?? '') === skuKey
+        )) return true;
+        if (variantName && v.name === variantName) return true;
+        return false;
+    };
+
+    let variant = (product?.product_variants || []).find(matchesTarget) || null;
+    if (!variant && Array.isArray(product?.variants)) {
+        variant = product.variants.find(matchesTarget) || null;
+    }
+    if (variant) return { product, variant };
+
+    // Direct lookup inside the resolved product (embedded list may be capped).
+    if (product?.id && target) {
+        const inProduct = await findVariantInProduct(db, product.id, target, '*');
+        if (inProduct.error) return { product, variant: null, error: inProduct.error };
+        if (inProduct.data) return { product, variant: inProduct.data };
+
+        if (skuKey && skuKey !== target) {
+            const bySku = await findVariantInProduct(db, product.id, skuKey, '*');
+            if (bySku.error) return { product, variant: null, error: bySku.error };
+            if (bySku.data) return { product, variant: bySku.data };
+        }
+    }
+
+    // Global fallback: the variant lives under a different product than the
+    // resolved one. Resolve the owner product and the variant inside it.
+    if (target) {
+        const global = await findVariantByPublicId(db, target, 'id, product_id, vendor_variant_id');
+        if (global.error) return { product, variant: null, error: global.error };
+
+        const ownerId = global.data?.product_id;
+        if (ownerId && String(ownerId) !== String(product?.id ?? '')) {
+            const owner = await findProductByAnyId(db, ownerId, '*');
+            if (owner.error) return { product, variant: null, error: owner.error };
+            if (owner.data) {
+                const inOwner = await findVariantInProduct(db, owner.data.id, target, '*');
+                if (inOwner.error) return { product: owner.data, variant: null, error: inOwner.error };
+                return { product: owner.data, variant: inOwner.data || null };
+            }
+        }
+    }
+
+    return { product, variant: null };
+}
+
 module.exports = {
     findVariantByPublicId,
     findProductByAnyId,
     findProductByExternalId,
     findVariantInProduct,
+    resolveCheckoutVariant,
 };

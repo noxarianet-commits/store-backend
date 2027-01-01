@@ -1,6 +1,6 @@
 const supabase = require('../supabase');
 const productController = require('./productController');
-const { getActiveCatalog, PUBLIC_PRODUCT_SELECT } = require('../services/catalogService');
+const { getActiveCatalog, PUBLIC_PRODUCT_SELECT, fillCappedProductVariants } = require('../services/catalogService');
 const { groupProducts, buildMultiServerProduct, getCanonicalKey } = require('../utils/productGrouping');
 const { toPublicProduct } = require('../utils/publicProduct');
 const { findProductByAnyId } = require('../utils/productLookup');
@@ -203,6 +203,7 @@ async function listProducts(req, res) {
 
         const { data, error, count } = await query.range(offset, offset + limit - 1);
         if (error) throw error;
+        await fillCappedProductVariants(data || []);
 
         res.set('Cache-Control', PUBLIC_CACHE_HEADER);
         res.json({
@@ -238,6 +239,7 @@ async function getProductById(req, res) {
         if (!primary || primary.is_active === false || !isAvailableForChannel(primary, 'app')) {
             return res.status(404).json({ success: false, code: 'PRODUCT_NOT_FOUND', error: 'Produk tidak ditemukan.' });
         }
+        await fillCappedProductVariants([primary]);
 
         // Bill products are standalone; do not merge peer products across
         // billers whose display names happen to normalize to the same key.

@@ -500,6 +500,141 @@ async function globalMarkup(req, res) {
     }
 }
 
+/**
+ * GET /api/admin/products/markup-tiers?vendor=
+ */
+async function getMarkupTiers(req, res) {
+    try {
+        const vendor = String(req.query.vendor || '');
+        if (!vendor || !vendorRegistry.has(vendor)) {
+            return res.status(400).json({ error: `Vendor '${vendor}' tidak ditemukan` });
+        }
+        const tiers = await productSyncService.getVendorMarkupTiers(vendor);
+        res.json({ success: true, vendor, tiers });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+}
+
+/**
+ * PUT /api/admin/products/markup-tiers
+ * Body: { vendor, tiers: [{ min, max|null, markup }] }
+ */
+async function saveMarkupTiers(req, res) {
+    try {
+        const vendor = String(req.body?.vendor || '');
+        if (!vendor || !vendorRegistry.has(vendor)) {
+            return res.status(400).json({ error: `Vendor '${vendor}' tidak ditemukan` });
+        }
+        const tiers = await productSyncService.setVendorMarkupTiers(vendor, req.body?.tiers);
+        res.json({ success: true, vendor, tiers });
+    } catch (err) {
+        if (err.status && err.status < 500) {
+            return res.status(err.status).json({ error: err.message, code: err.code });
+        }
+        logger.error('vendor_markup_tiers_save_failed', { error: err });
+        res.status(500).json({ error: err.message });
+    }
+}
+
+/**
+ * POST /api/admin/products/markup-tiers/apply
+ * Body: { vendor, tiers? } — applies the given tiers, or the saved ones.
+ */
+async function applyMarkupTiers(req, res) {
+    try {
+        const vendor = String(req.body?.vendor || '');
+        if (!vendor || !vendorRegistry.has(vendor)) {
+            return res.status(400).json({ error: `Vendor '${vendor}' tidak ditemukan` });
+        }
+        const result = await productSyncService.applyMarkupTiers(vendor, req.body?.tiers);
+        if (!result.success) {
+            return res.status(400).json({ success: false, error: result.error });
+        }
+        res.json({ success: true, message: `Range markup diterapkan ke ${result.updated} varian ${vendor}`, ...result });
+    } catch (err) {
+        logger.error('vendor_markup_tiers_apply_failed', { error: err });
+        res.status(500).json({ error: err.message });
+    }
+}
+
+async function resolveProductForMarkupTiers(req, res) {
+    const productId = toBigIntId(req.params.id);
+    if (!productId) {
+        res.status(400).json({ error: 'ID produk tidak valid' });
+        return null;
+    }
+    const { data: product, error } = await supabase
+        .from('products')
+        .select('id, vendor, product_type')
+        .eq('id', productId)
+        .maybeSingle();
+    if (error || !product) {
+        res.status(404).json({ error: 'Produk tidak ditemukan' });
+        return null;
+    }
+    return product;
+}
+
+/**
+ * GET /api/admin/products/products/:id/markup-tiers
+ */
+async function getProductMarkupTiers(req, res) {
+    try {
+        const product = await resolveProductForMarkupTiers(req, res);
+        if (!product) return;
+        const tiers = await productSyncService.getProductMarkupTiers(product.id);
+        res.json({ success: true, productId: String(product.id), tiers });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+}
+
+/**
+ * PUT /api/admin/products/products/:id/markup-tiers
+ * Body: { tiers: [{ min, max|null, markup }] }
+ */
+async function saveProductMarkupTiers(req, res) {
+    try {
+        const product = await resolveProductForMarkupTiers(req, res);
+        if (!product) return;
+        if (product.product_type === 'postpaid') {
+            return res.status(400).json({ error: 'Range markup hanya untuk produk prepaid.' });
+        }
+        const tiers = await productSyncService.setProductMarkupTiers(product.id, req.body?.tiers);
+        res.json({ success: true, productId: String(product.id), tiers });
+    } catch (err) {
+        if (err.status && err.status < 500) {
+            return res.status(err.status).json({ error: err.message, code: err.code });
+        }
+        logger.error('product_markup_tiers_save_failed', { error: err });
+        res.status(500).json({ error: err.message });
+    }
+}
+
+/**
+ * POST /api/admin/products/products/:id/markup-tiers/apply
+ * Body: { tiers? } — applies the given tiers, or the saved ones, to every
+ * variant of this product matched by base_price.
+ */
+async function applyProductMarkupTiers(req, res) {
+    try {
+        const product = await resolveProductForMarkupTiers(req, res);
+        if (!product) return;
+        if (product.product_type === 'postpaid') {
+            return res.status(400).json({ error: 'Range markup hanya untuk produk prepaid.' });
+        }
+        const result = await productSyncService.applyProductMarkupTiers(product.id, req.body?.tiers);
+        if (!result.success) {
+            return res.status(400).json({ success: false, error: result.error });
+        }
+        res.json({ success: true, message: `Range markup diterapkan ke ${result.updated} varian produk`, ...result });
+    } catch (err) {
+        logger.error('product_markup_tiers_apply_failed', { error: err });
+        res.status(500).json({ error: err.message });
+    }
+}
+
 module.exports = {
     sync,
     syncStatus,
@@ -514,4 +649,10 @@ module.exports = {
     toggleVariantHidden,
     updateVariantNote,
     globalMarkup,
+    getMarkupTiers,
+    saveMarkupTiers,
+    applyMarkupTiers,
+    getProductMarkupTiers,
+    saveProductMarkupTiers,
+    applyProductMarkupTiers,
 };

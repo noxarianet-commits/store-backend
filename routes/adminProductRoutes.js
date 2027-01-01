@@ -30,4 +30,14 @@ router.patch('/products/:productId/variant/:variantId/note', adminProductControl
 // Global markup
 router.post('/global-markup', adminProductController.globalMarkup);
 
+// Markup by range (tiers per vendor, matched by base_price)
+router.get('/markup-tiers', adminProductController.getMarkupTiers);
+router.put('/markup-tiers', adminProductController.saveMarkupTiers);
+router.post('/markup-tiers/apply', adminProductController.applyMarkupTiers);
+
+// Markup by range per product (matched by base_price within that product only)
+router.get('/products/:id/markup-tiers', adminProductController.getProductMarkupTiers);
+router.put('/products/:id/markup-tiers', adminProductController.saveProductMarkupTiers);
+router.post('/products/:id/markup-tiers/apply', adminProductController.applyProductMarkupTiers);
+
 module.exports = router;

@@ -84,6 +84,17 @@ router.post(
     webhookController.handleOkeconnectWebhook
 );
 
+/**
+ * POST /api/webhooks/melo
+ * Callback final Melo H2H. Verifikasi HMAC-SHA256 atas raw body
+ * (header X-H2H-Signature, secret MELO_WEBHOOK_SECRET).
+ */
+router.post(
+    '/melo',
+    rawBodyMiddleware,
+    webhookController.handleMeloWebhook
+);
+
 module.exports = router;
 
 

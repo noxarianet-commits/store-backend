@@ -774,11 +774,155 @@ async function handleOkeconnectWebhook(req, res) {
     }
 }
 
+// ══════════════════════════════════════════════════════════════════════════
+// HANDLER 7 — POST /api/webhooks/melo
+// Callback final Melo H2H (success/failed). Verifikasi HMAC-SHA256 hex
+// (header X-H2H-Signature) terhadap raw body dengan MELO_WEBHOOK_SECRET.
+// Event non-final (action_change, follow_up_change, complaint_offer,
+// product.*) di-ack 200 saja pada fase ini dan tidak menyentuh order.
+// ══════════════════════════════════════════════════════════════════════════
+
+async function handleMeloWebhook(req, res) {
+    try {
+        let adapter;
+        try {
+            adapter = vendorRegistry.get('melo');
+        } catch (err) {
+            return res.status(500).json({ error: 'Vendor adapter melo missing' });
+        }
+
+        const webhookSecret = process.env.MELO_WEBHOOK_SECRET || '';
+        if (!webhookSecret) {
+            logger.error('melo_webhook_secret_missing');
+            return res.status(401).json({ error: 'Webhook secret not configured' });
+        }
+
+        const signature = req.headers['x-h2h-signature'] || '';
+        const rawBody = req.rawBody || (Buffer.isBuffer(req.body) ? req.body.toString('utf8') : '');
+        if (!adapter.verifyWebhookSignature(rawBody, signature, webhookSecret)) {
+            logger.warn('melo_webhook_signature_invalid');
+            return res.status(401).json({ error: 'Invalid signature' });
+        }
+
+        let body;
+        try {
+            body = (req.body && typeof req.body === 'object' && !Buffer.isBuffer(req.body))
+                ? req.body
+                : JSON.parse(rawBody || '{}');
+        } catch {
+            return res.status(400).json({ error: 'Invalid JSON body' });
+        }
+
+        const eventName = body.event || '';
+        if (eventName && eventName !== 'transaction.result') {
+            logger.debug('melo_webhook_event_ignored', { event: eventName, id: body.id || null });
+            return res.status(200).json({ received: true });
+        }
+
+        const refId = body.buyer_trx_id || '';
+        const status = String(body.status || '').toLowerCase();
+        if (!refId || !['success', 'failed'].includes(status)) {
+            return res.status(200).json({ received: true, ignored: true });
+        }
+
+        const { data: order, error: fetchError } = await supabase
+            .from('orders')
+            .select('*')
+            .or(`vendor_order_id.eq.${refId},id.eq.${refId}`)
+            .eq('vendor', 'melo')
+            .maybeSingle();
+
+        if (fetchError || !order) {
+            logger.warn('melo_webhook_order_not_found', { refId, status });
+            return res.status(200).json({ received: true, order_not_found: true });
+        }
+
+        if (String(order.status || '').toUpperCase() === 'COMPLETED') {
+            return res.status(200).json({ received: true, already_processed: true });
+        }
+
+        // Simpan UUID transaksi Melo untuk rekonsiliasi manual bila perlu.
+        if (body.id && order.account_details?.transaction_id !== body.id) {
+            const details = { ...(order.account_details || {}), transaction_id: body.id };
+            await supabase.from('orders').update({ account_details: details }).eq('id', order.id);
+            order.account_details = details;
+        }
+
+        if (status === 'success') {
+            // markCompleted juga membalik refund otomatis bila order sempat
+            // FAILED/REFUNDED (vendor sukses terlambat).
+            const completed = await orderStatusService.markCompleted(order, {
+                sn: body.serial_number || null,
+                data: { raw: JSON.stringify(body) },
+            });
+
+            emailService.sendOrderCompletedEmail({
+                ...completed,
+                account_details: completed.account_details,
+                vendor_invoice: completed.vendor_invoice,
+            }).catch(err => logger.error('melo_email_completed_failed', { message: err.message }));
+
+            return res.status(200).json({ received: true, status: 'completed' });
+        }
+
+        // status === 'failed'
+        const wasFailed = ['FAILED', 'REFUND_PENDING', 'REFUNDED'].includes(String(order.status || '').toUpperCase());
+        if (wasFailed) {
+            return res.status(200).json({ received: true, already_processed: true });
+        }
+
+        const errorMsg = body.message || body.error_code || 'Transaksi gagal di Melo';
+
+        const { data: failedRows, error: failedError } = await supabase
+            .from('orders')
+            .update({
+                status: 'FAILED',
+                error_message: errorMsg,
+                vendor_status: 'failed',
+            })
+            .eq('id', order.id)
+            .in('status', ['PROCESSING', 'PROCESSING_LOCK', 'FAILED', 'REFUND_PENDING'])
+            .select('id');
+
+        if (failedError) {
+            logger.error('melo_webhook_failed_update_failed', { orderId: order.id, message: failedError.message });
+            return res.status(500).json({ error: failedError.message });
+        }
+
+        if (!failedRows || failedRows.length === 0) {
+            return res.status(200).json({ received: true, already_processed: true });
+        }
+
+        const settled = await orderStatusService.settleFailedOrder(
+            order,
+            errorMsg,
+            'Refund otomatis: Transaksi gagal di Melo'
+        );
+
+        if (settled.status !== 'COMPLETED') {
+            emailService.sendOrderFailedEmail(order)
+                .catch(err => logger.error('melo_email_failed_failed', { message: err.message }));
+
+            await pushService.notifyOrderFailed({
+                ...order,
+                status: settled.status,
+                error_message: errorMsg,
+            });
+        }
+
+        return res.status(200).json({ received: true, status: settled.status });
+    } catch (err) {
+        logger.error('melo_webhook_failed', { error: err });
+        return res.status(500).json({ error: err.message });
+    }
+}
+
 module.exports = {
     handlePaymentGatewayWebhook,
     handleSekalipayWebhook,
     handleSekalipayGatewayWebhook,
     handleDyqrisWebhook,
     handleOkeconnectWebhook,
+    handleMeloWebhook,
 };
 

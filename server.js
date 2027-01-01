@@ -16,8 +16,10 @@ const productSyncService = require('./services/productSyncService');
 const vendorRegistry = require('./services/vendors/vendorRegistry');
 const SekalipayAdapter = require('./services/vendors/SekalipayAdapter');
 const OkeconnectAdapter = require('./services/vendors/OkeconnectAdapter');
+const MeloAdapter = require('./services/vendors/MeloAdapter');
 vendorRegistry.register('sekalipay', new SekalipayAdapter());
 vendorRegistry.register('okeconnect', new OkeconnectAdapter());
+vendorRegistry.register('melo', new MeloAdapter());
 
 
 // Routes — Unified
@@ -268,7 +270,24 @@ if (cronEnabled) {
         }
     });
 
-    // Background balance refresh for OkeConnect
+    // Melo full sync daily at 04:45 (Ewallet regular catalog only)
+    cron.schedule('45 4 * * *', async () => {
+        if (productSyncRunning) {
+            logger.warn('product_sync_skipped_overlap', { job: 'melo_full' });
+            return;
+        }
+        productSyncRunning = true;
+        try {
+            const result = await productSyncService.syncVendor('melo', { type: 'full' });
+            logger.info('product_sync_completed', { job: 'melo_full', ...result });
+        } catch (err) {
+            logger.error('product_sync_failed', { job: 'melo_full', error: err });
+        } finally {
+            productSyncRunning = false;
+        }
+    });
+
+    // Background balance refresh for OkeConnect & Melo
     cron.schedule('*/5 * * * *', async () => {
         try {
             const okeAdapter = vendorRegistry.get('okeconnect');
@@ -277,6 +296,14 @@ if (cronEnabled) {
             }
         } catch (err) {
             logger.warn('okeconnect_balance_refresh_failed', { message: err.message });
+        }
+        try {
+            const meloAdapter = vendorRegistry.get('melo');
+            if (meloAdapter) {
+                await meloAdapter.getBalance({ force: true });
+            }
+        } catch (err) {
+            logger.warn('melo_balance_refresh_failed', { message: err.message });
         }
     });
 
@@ -365,7 +392,7 @@ if (cronEnabled) {
 
     logger.info('cron_scheduled', {
         paymentSchedule,
-        productSync: 'sekalipay delta 1h/full 03:00, okeconnect full 04:00, okeconnect postpaid 04:30',
+        productSync: 'sekalipay delta 1h/full 03:00, okeconnect full 04:00, okeconnect postpaid 04:30, melo full 04:45',
         orderReconciliation: 'every 5 minutes',
         billQuoteCleanup: 'every 10 minutes',
         otpCleanup: 'daily 05:15',

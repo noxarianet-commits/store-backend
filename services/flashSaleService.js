@@ -4,6 +4,7 @@ const { getActiveCatalog } = require('./catalogService');
 const { isAvailableForChannel } = require('../utils/channel');
 const { getCanonicalDisplayName } = require('../utils/productGrouping');
 const { toBigIntId } = require('../utils/dbIds');
+const { normalizeTiers, findTier, tierLabel } = require('../utils/markupTiers');
 const { findVariantInProduct } = require('../utils/productLookup');
 const { logger } = require('../utils/logger');
 
@@ -1599,6 +1600,325 @@ async function addItem(sessionId, payload = {}) {
     return mapItem(data, product, variant, { includeCost: true });
 }
 
+// ══════════════════════════════════════════════════════════════════════════
+// Bulk range items: markup tiers matched by base_price, resolved entirely
+// on the backend. Preview and apply share the same resolver so the counts
+// an admin sees are exactly what gets inserted.
+// ══════════════════════════════════════════════════════════════════════════
+
+const MAX_RANGE_PRODUCTS = 500;
+const RANGE_INSERT_CHUNK = 200;
+const RANGE_PREVIEW_LIMIT = 500;
+
+function normalizeRangeTiers(input) {
+    try {
+        return normalizeTiers(input);
+    } catch (err) {
+        throw new FlashSaleError(err.message, { status: 400, code: 'VALIDATION_ERROR' });
+    }
+}
+
+async function resolveRangeProductMap(payload = {}) {
+    const productMap = new Map();
+
+    const explicitIds = [...new Set((payload.productIds || []).map(toBigIntId).filter(Boolean))];
+    if (explicitIds.length > 0) {
+        const { productMap: byId } = await fetchProductsAndVariants(explicitIds, []);
+        for (const [key, value] of byId) productMap.set(key, value);
+    }
+
+    const scope = payload.scope && typeof payload.scope === 'object' ? payload.scope : {};
+    if (scope.vendor || scope.category || scope.search) {
+        let query = supabase
+            .from('products')
+            .select('*')
+            .eq('is_active', true);
+        if (scope.vendor) query = query.eq('vendor', String(scope.vendor));
+        if (scope.category) query = query.eq('category', String(scope.category));
+        if (scope.search) {
+            query = query.or(`name.ilike.%${scope.search}%,category.ilike.%${scope.search}%,brand.ilike.%${scope.search}%`);
+        }
+        const { data, error } = await query.range(0, MAX_RANGE_PRODUCTS - 1);
+        if (error) throw error;
+        for (const product of data || []) productMap.set(String(product.id), product);
+    }
+
+    if (productMap.size > MAX_RANGE_PRODUCTS) {
+        throw new FlashSaleError(
+            `Target range terlalu banyak (${productMap.size} produk). Persempit pilihan produk atau scope (maksimal ${MAX_RANGE_PRODUCTS} produk).`,
+            { status: 400, code: 'VALIDATION_ERROR' }
+        );
+    }
+    return productMap;
+}
+
+/**
+ * Batch schedule-conflict lookup for range adds: variants/products that
+ * already appear in another ACTIVE session overlapping this session's
+ * window. Mirrors findOverlappingConflict semantics for the per-variant
+ * addItem path, but with a constant number of queries.
+ */
+async function fetchRangeScheduleConflicts(session, productMap, variantsByProduct) {
+    const conflictVariantIds = new Set();
+    const conflictProductIds = new Set();
+    if (!session.is_active) return { conflictVariantIds, conflictProductIds };
+
+    const candidateSessionIds = new Set();
+    const variantConflictSessions = new Map();
+    const productConflictSessions = new Map();
+    const remember = (map, key, sessionId) => {
+        const k = String(key);
+        if (!map.has(k)) map.set(k, new Set());
+        map.get(k).add(String(sessionId));
+        candidateSessionIds.add(String(sessionId));
+    };
+
+    const candidateVariantIds = [];
+    for (const variants of variantsByProduct.values()) {
+        for (const variant of variants) candidateVariantIds.push(variant.id);
+    }
+    if (candidateVariantIds.length > 0) {
+        const { data, error } = await supabase
+            .from('flash_sale_items')
+            .select('variant_id, session_id')
+            .in('variant_id', candidateVariantIds)
+            .is('deleted_at', null)
+            .neq('session_id', session.id);
+        if (error) throw error;
+        for (const row of data || []) remember(variantConflictSessions, row.variant_id, row.session_id);
+    }
+
+    const productIds = [...productMap.keys()];
+    if (productIds.length > 0) {
+        const { data, error } = await supabase
+            .from('flash_sale_product_promos')
+            .select('product_id, session_id')
+            .in('product_id', productIds)
+            .is('deleted_at', null)
+            .neq('session_id', session.id);
+        if (error) {
+            logger.warn('flash_sale_range_promo_conflict_query_failed', { code: error.code });
+        } else {
+            for (const row of data || []) remember(productConflictSessions, row.product_id, row.session_id);
+        }
+    }
+
+    if (candidateSessionIds.size === 0) return { conflictVariantIds, conflictProductIds };
+
+    const { data: overlapping, error: sessionError } = await supabase
+        .from('flash_sale_sessions')
+        .select('id')
+        .in('id', [...candidateSessionIds])
+        .eq('is_active', true)
+        .is('deleted_at', null)
+        .lt('start_at', session.end_at)
+        .gt('end_at', session.start_at);
+    if (sessionError) throw sessionError;
+
+    const overlappingIds = new Set((overlapping || []).map(s => String(s.id)));
+    for (const [variantId, sessionIds] of variantConflictSessions) {
+        if ([...sessionIds].some(id => overlappingIds.has(id))) conflictVariantIds.add(variantId);
+    }
+    for (const [productId, sessionIds] of productConflictSessions) {
+        if ([...sessionIds].some(id => overlappingIds.has(id))) conflictProductIds.add(productId);
+    }
+    return { conflictVariantIds, conflictProductIds };
+}
+
+async function resolveRangeItems(session, payload = {}) {
+    const tiers = normalizeRangeTiers(payload.tiers);
+    const quota = parseInteger(payload.quota, 'Kuota Promo');
+    if (quota < 1) {
+        throw new FlashSaleError('Kuota minimal 1.', { status: 400, code: 'VALIDATION_ERROR' });
+    }
+
+    const productMap = await resolveRangeProductMap(payload);
+    if (productMap.size === 0) {
+        throw new FlashSaleError('Tidak ada produk yang cocok dengan pilihan/scope.', {
+            status: 400,
+            code: 'NO_PRODUCTS',
+        });
+    }
+
+    const variantsByProduct = await fetchVariantsByProductIds([...productMap.keys()]);
+    const existingItems = await fetchSessionItems([session.id]);
+    const existingVariantIds = new Set(existingItems.map(item => String(item.variant_id)));
+    const sessionPromos = await fetchSessionProductPromos([session.id]);
+    const promoProductIds = new Set(sessionPromos.map(promo => String(promo.product_id)));
+    const { conflictVariantIds, conflictProductIds } = await fetchRangeScheduleConflicts(
+        session,
+        productMap,
+        variantsByProduct
+    );
+
+    const matched = [];
+    const skipped = [];
+    const skip = (product, variant, reason) => {
+        skipped.push({
+            productId: product.id,
+            variantDbId: variant?.id ?? null,
+            variantId: variant?.vendor_variant_id ?? null,
+            productName: product.name || null,
+            variantName: variant?.name || null,
+            reason,
+        });
+    };
+
+    for (const product of productMap.values()) {
+        const variants = variantsByProduct.get(String(product.id)) || [];
+        for (const variant of variants) {
+            if (!isEligibleFlashSaleTarget(product, variant)) {
+                skip(product, variant, 'INELIGIBLE');
+                continue;
+            }
+            const basePrice = getVariantBasePrice(variant);
+            const tier = findTier(tiers, basePrice);
+            if (!tier) {
+                skip(product, variant, 'NO_TIER');
+                continue;
+            }
+            const normalPrice = getVariantNormalPrice(variant);
+            const flashPrice = Math.ceil(basePrice + tier.markup);
+            if (flashPrice < MIN_FLASH_PRICE) {
+                skip(product, variant, 'PRICE_TOO_LOW');
+                continue;
+            }
+            if (flashPrice >= normalPrice) {
+                skip(product, variant, 'NOT_CHEAPER');
+                continue;
+            }
+            if (existingVariantIds.has(String(variant.id))) {
+                skip(product, variant, 'DUPLICATE_IN_SESSION');
+                continue;
+            }
+            if (promoProductIds.has(String(product.id))) {
+                skip(product, variant, 'PRODUCT_PROMO_CONFLICT');
+                continue;
+            }
+            if (conflictVariantIds.has(String(variant.id)) || conflictProductIds.has(String(product.id))) {
+                skip(product, variant, 'SCHEDULE_CONFLICT');
+                continue;
+            }
+            matched.push({ product, variant, tier, markup: tier.markup, basePrice, normalPrice, flashPrice });
+        }
+    }
+
+    return { tiers, quota, productCount: productMap.size, matched, skipped };
+}
+
+function aggregateSkippedByReason(skipped) {
+    const counts = {};
+    for (const entry of skipped || []) {
+        counts[entry.reason] = (counts[entry.reason] || 0) + 1;
+    }
+    return counts;
+}
+
+async function previewRangeItems(sessionId, payload = {}) {
+    const session = await getSessionRow(sessionId);
+    const resolved = await resolveRangeItems(session, payload);
+
+    return {
+        sessionId: session.id,
+        productCount: resolved.productCount,
+        matchedCount: resolved.matched.length,
+        matchedTruncated: resolved.matched.length > RANGE_PREVIEW_LIMIT,
+        matched: resolved.matched.slice(0, RANGE_PREVIEW_LIMIT).map((entry) => ({
+            productId: entry.product.id,
+            productName: getCanonicalDisplayName(entry.product),
+            variantId: entry.variant.vendor_variant_id,
+            variantDbId: entry.variant.id,
+            variantName: entry.variant.name,
+            basePrice: entry.basePrice,
+            normalPrice: entry.normalPrice,
+            flashPrice: entry.flashPrice,
+            markup: entry.markup,
+            tierMin: entry.tier.min,
+            tierMax: entry.tier.max,
+        })),
+        skippedCount: resolved.skipped.length,
+        skippedByReason: aggregateSkippedByReason(resolved.skipped),
+    };
+}
+
+async function applyRangeItems(sessionId, payload = {}) {
+    const session = await getSessionRow(sessionId);
+    const resolved = await resolveRangeItems(session, payload);
+
+    const rows = resolved.matched.map((entry) => ({
+        session_id: session.id,
+        product_id: entry.product.id,
+        variant_id: entry.variant.id,
+        flash_price: entry.flashPrice,
+        quota: resolved.quota,
+        sold: 0,
+    }));
+
+    const insertedIds = [];
+    const insertSkipped = [];
+
+    for (let i = 0; i < rows.length; i += RANGE_INSERT_CHUNK) {
+        const chunk = rows.slice(i, i + RANGE_INSERT_CHUNK);
+        const { data, error } = await supabase
+            .from('flash_sale_items')
+            .insert(chunk)
+            .select('id');
+
+        if (!error) {
+            insertedIds.push(...(data || []).map(row => row.id));
+            continue;
+        }
+        if (error.code !== '23505') throw error;
+
+        // A duplicate slipped into the chunk (race): retry row by row so
+        // only the duplicate rows are skipped.
+        for (let j = 0; j < chunk.length; j++) {
+            const entry = resolved.matched[i + j];
+            const single = await supabase
+                .from('flash_sale_items')
+                .insert([chunk[j]])
+                .select('id')
+                .single();
+            if (!single.error) {
+                insertedIds.push(single.data.id);
+            } else if (single.error.code === '23505') {
+                insertSkipped.push({
+                    productId: entry.product.id,
+                    variantDbId: entry.variant.id,
+                    variantId: entry.variant.vendor_variant_id,
+                    productName: entry.product.name || null,
+                    variantName: entry.variant.name || null,
+                    reason: 'DUPLICATE_IN_SESSION',
+                });
+            } else {
+                throw single.error;
+            }
+        }
+    }
+
+    const insertSkippedVariantIds = new Set(insertSkipped.map(entry => String(entry.variantDbId)));
+    const perTier = {};
+    for (const entry of resolved.matched) {
+        if (insertSkippedVariantIds.has(String(entry.variant.id))) continue;
+        const label = tierLabel(entry.tier);
+        perTier[label] = (perTier[label] || 0) + 1;
+    }
+
+    const skippedAll = [...resolved.skipped, ...insertSkipped];
+    if (insertedIds.length > 0) cacheService.invalidateHome();
+
+    return {
+        sessionId: session.id,
+        productCount: resolved.productCount,
+        matchedCount: resolved.matched.length,
+        insertedCount: insertedIds.length,
+        skippedCount: skippedAll.length,
+        skippedByReason: aggregateSkippedByReason(skippedAll),
+        perTier,
+        tiers: resolved.tiers,
+    };
+}
+
 async function updateItem(itemId, payload = {}) {
     const existing = await getItemRow(itemId);
     const hasPrice = Object.prototype.hasOwnProperty.call(payload, 'flashPrice');
@@ -1696,6 +2016,8 @@ module.exports = {
     addItem,
     updateItem,
     deleteItem,
+    previewRangeItems,
+    applyRangeItems,
     addProductPromo,
     updateProductPromo,
     deleteProductPromo,

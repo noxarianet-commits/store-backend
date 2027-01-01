@@ -68,6 +68,16 @@ class OrderFulfillmentService {
             };
         }
 
+        if (vendorName === 'melo') {
+            return {
+                variantId,
+                sku: variantId,
+                target: note,
+                zoneId,
+                accountDetails: order.account_details,
+            };
+        }
+
         // Generic fallback for future vendors
         return {
             variantId,

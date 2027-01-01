@@ -54,6 +54,24 @@ async function addItem(req, res) {
     }
 }
 
+async function previewRangeItems(req, res) {
+    try {
+        const data = await flashSaleService.previewRangeItems(req.params.id, req.body || {});
+        res.json({ success: true, data });
+    } catch (err) {
+        handleError(res, err, 'admin_flash_sales_preview_range_items');
+    }
+}
+
+async function applyRangeItems(req, res) {
+    try {
+        const data = await flashSaleService.applyRangeItems(req.params.id, req.body || {});
+        res.status(201).json({ success: true, data });
+    } catch (err) {
+        handleError(res, err, 'admin_flash_sales_apply_range_items');
+    }
+}
+
 async function updateItem(req, res) {
     try {
         const item = await flashSaleService.updateItem(req.params.itemId, req.body || {});
@@ -107,6 +125,8 @@ module.exports = {
     addItem,
     updateItem,
     deleteItem,
+    previewRangeItems,
+    applyRangeItems,
     addProductPromo,
     updateProductPromo,
     deleteProductPromo,

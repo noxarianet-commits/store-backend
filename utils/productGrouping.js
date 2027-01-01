@@ -9,7 +9,44 @@ const { sanitizeProviderMeta } = require('./publicProduct');
 const VENDOR_DISPLAY_NAMES = {
     sekalipay: 'Server 1 (Sekalipay)',
     okeconnect: 'Server 2 (OkeConnect)',
+    melo: 'Server 3 (Melo)',
 };
+
+// Explicit server ordering so Melo never displaces OkeConnect as Server 2.
+const SERVER_ORDER = {
+    sekalipay: 0,
+    okeconnect: 1,
+    melo: 2,
+};
+
+/**
+ * Melo sells the same nominal through several routes at different prices.
+ * For customers there is exactly one card per nominal: the cheapest
+ * variant wins. Variants without a nominal pass through untouched.
+ */
+function dedupeMeloVariants(variants) {
+    const winners = new Map();
+    const passthrough = [];
+
+    for (const v of variants || []) {
+        const nominal = v.provider_meta?.nominal_value ?? v.nominal_value;
+        if (!nominal) {
+            passthrough.push(v);
+            continue;
+        }
+        const key = String(nominal);
+        const current = winners.get(key);
+        const price = v.price ?? v.sell_price ?? 0;
+        const currentPrice = current ? (current.price ?? current.sell_price ?? 0) : Infinity;
+        if (price < currentPrice ||
+            (price === currentPrice && String(v.id) < String(current.id))) {
+            winners.set(key, v);
+        }
+    }
+
+    return [...winners.values(), ...passthrough]
+        .sort((a, b) => ((a.price ?? a.sell_price ?? 0) - (b.price ?? b.sell_price ?? 0)));
+}
 
 /**
  * Normalizes product name to generate a canonical group key.
@@ -26,6 +63,7 @@ function getCanonicalKey(name) {
         // Remove vendor tags
         .replace(/\(okeconnect\)/gi, '')
         .replace(/\(sekalipay\)/gi, '')
+        .replace(/\(melo\)/gi, '')
         .replace(/\(fincloud\)/gi, '')
         // Remove prefixes
         .replace(/^tpg\s+/i, '')
@@ -63,6 +101,7 @@ function getCanonicalDisplayName(product) {
     name = name
         .replace(/\s*\(OkeConnect\)/gi, '')
         .replace(/\s*\(Sekalipay\)/gi, '')
+        .replace(/\s*\(Melo\)/gi, '')
         .replace(/\s*\(Fincloud\)/gi, '')
         .replace(/^TPG\s+/i, '')
         .replace(/^Top Up Saldo\s+/i, '')
@@ -96,7 +135,7 @@ function getCanonicalDisplayName(product) {
 function formatPublicVariants(rawVariants = [], vendor = 'sekalipay', productId = null, productType = 'prepaid') {
     const isPostpaid = productType === 'postpaid';
 
-    return (rawVariants || [])
+    const mapped = (rawVariants || [])
         .filter(v => v.is_active !== false && !v.is_hidden)
         .map(v => ({
             id: isPostpaid ? String(v.id) : v.vendor_variant_id,
@@ -113,9 +152,15 @@ function formatPublicVariants(rawVariants = [], vendor = 'sekalipay', productId 
             required_fields: v.required_fields || [],
             validation: v.validation || {},
             provider_meta: sanitizeProviderMeta(v.provider_meta, isPostpaid),
+            nominal_value: v.provider_meta?.nominal_value || null,
             note: v.note || '',
-        }))
-        .sort((a, b) => (a.price || 0) - (b.price || 0));
+        }));
+
+    // Melo: one card per nominal (cheapest route wins). Group-level dedupe
+    // in groupProducts also covers nominals shared across merged products
+    // (e.g. GoPay Customer + GoPay Driver under one Melo server).
+    const variants = vendor === 'melo' ? dedupeMeloVariants(mapped) : mapped;
+    return variants.sort((a, b) => (a.price || 0) - (b.price || 0));
 }
 
 /**
@@ -184,10 +229,20 @@ function groupProducts(productRows = []) {
     // Finalize each group: sort servers (sekalipay first, then okeconnect, etc.) and variants
     const result = [];
     for (const group of groups.values()) {
-        // Sort servers so Server 1 (sekalipay) is always first if present
+        // Melo nominals can span multiple merged products (GoPay Customer +
+        // GoPay Driver, Maxim Customer + Driver, ...), so dedupe per server
+        // after all peer products have been merged into it.
+        for (const server of group.servers) {
+            if (server.vendor === 'melo') {
+                server.variants = dedupeMeloVariants(server.variants);
+            }
+        }
+
+        // Sort servers by the explicit vendor order (Server 1..3), then name
         group.servers.sort((a, b) => {
-            if (a.vendor === 'sekalipay') return -1;
-            if (b.vendor === 'sekalipay') return 1;
+            const orderA = SERVER_ORDER[a.vendor] ?? 99;
+            const orderB = SERVER_ORDER[b.vendor] ?? 99;
+            if (orderA !== orderB) return orderA - orderB;
             return a.vendor.localeCompare(b.vendor);
         });
 
@@ -252,9 +307,11 @@ function buildMultiServerProduct(primaryProduct, peerProducts = []) {
 
 module.exports = {
     VENDOR_DISPLAY_NAMES,
+    SERVER_ORDER,
     getCanonicalKey,
     getCanonicalDisplayName,
     formatPublicVariants,
     groupProducts,
     buildMultiServerProduct,
+    dedupeMeloVariants,
 };

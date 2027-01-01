@@ -367,11 +367,13 @@ async function createPayment(req, res) {
             ? (provider_qty || 0)
             : (matchedVariant.base_price || matchedVariant.sell_price || amount);
 
-        if (actualVendor === 'okeconnect') {
+        if (actualVendor === 'okeconnect' || actualVendor === 'melo') {
             const balanceRes = await adapter.getBalance();
-            if (balanceRes.success && typeof balanceRes.balance === 'number') {
+            // Akun Melo sandbox tidak punya saldo live, tapi order disimulasikan tanpa debit.
+            const isSandbox = actualVendor === 'melo' && balanceRes.data?.is_sandbox_mode;
+            if (balanceRes.success && typeof balanceRes.balance === 'number' && !isSandbox) {
                 if (balanceRes.balance < requiredVendorCost) {
-                    logger.warn('okeconnect_balance_insufficient', { balance: balanceRes.balance, required: requiredVendorCost });
+                    logger.warn(`${actualVendor}_balance_insufficient`, { balance: balanceRes.balance, required: requiredVendorCost });
                     return res.status(400).json({
                         error: 'Mohon maaf, saldo server sedang dalam pengisian. Silakan coba beberapa saat lagi atau pilih server lain.'
                     });
@@ -454,6 +456,44 @@ async function createPayment(req, res) {
                         resolvedCustomerName = valRes.data.account_name || valRes.data.display_name;
                     }
                 }
+            }
+        } else if (actualVendor === 'melo' && matchedVariant.validation?.available && mandatoryValidation) {
+            // Hanya brand e-wallet dengan game_code check-nickname yang punya
+            // validation.available; brand lain (Maxim, VA, dll) lolos tanpa normalisasi nomor.
+            let targetId = customer_id || user_id || (typeof note === 'string' && !note.startsWith('{') ? note : '');
+
+            if (!targetId) {
+                return res.status(400).json({
+                    error: 'Nomor HP wajib diisi dan divalidasi terlebih dahulu',
+                });
+            }
+            if (/[a-zA-Z]/.test(targetId)) {
+                return res.status(400).json({ error: 'Nomor tujuan e-wallet tidak boleh mengandung huruf. Masukkan nomor HP yang valid (contoh: 08123456789)' });
+            }
+            const meloNormalized = normalizePhoneNumber(targetId);
+            if (!meloNormalized || !/^08[0-9]{8,13}$/.test(meloNormalized)) {
+                return res.status(400).json({ error: 'Format nomor e-wallet tidak valid. Harus diawali 08 dengan 10-14 digit angka.' });
+            }
+
+            const valRes = await adapter.validateAccount({
+                variantId: matchedVariant.vendor_variant_id || targetVariantId,
+                customerId: meloNormalized,
+                zoneId: zone_id,
+                productName: dbProduct.name,
+                brand: dbProduct.brand,
+                category: dbProduct.category,
+            });
+
+            if (!valRes.success || valRes.valid === false) {
+                if (valRes.message !== 'VALIDATION_NOT_AVAILABLE') {
+                    return res.status(400).json({
+                        error: valRes.message || 'ID Akun tujuan tidak valid atau tidak ditemukan. Mohon cek kembali ID Anda.'
+                    });
+                }
+            }
+
+            if (valRes.data?.account_name || valRes.data?.display_name) {
+                resolvedCustomerName = valRes.data.account_name || valRes.data.display_name;
             }
         } else if (actualVendor === 'sekalipay' && matchedVariant.validation?.available && mandatoryValidation) {
             try {

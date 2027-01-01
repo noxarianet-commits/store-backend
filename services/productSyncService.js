@@ -3,6 +3,7 @@ const vendorRegistry = require('./vendors/vendorRegistry');
 const cacheService = require('./cacheService');
 const { toBigIntId } = require('../utils/dbIds');
 const { findVariantByPublicId, findVariantInProduct } = require('../utils/productLookup');
+const { normalizeTiers, findTier, tierLabel } = require('../utils/markupTiers');
 const { logger } = require('../utils/logger');
 
 /**
@@ -534,6 +535,257 @@ class ProductSyncService {
 
         cacheService.invalidateHome();
         return { success: true, updatedCount };
+    }
+
+    /**
+     * Saved markup-by-range tiers for a vendor (settings row
+     * `${vendor}_markup_tiers`). Returns [] when nothing valid is stored.
+     */
+    async getVendorMarkupTiers(vendorName) {
+        try {
+            const { data, error } = await supabase
+                .from('settings')
+                .select('value')
+                .eq('key', `${vendorName}_markup_tiers`)
+                .maybeSingle();
+            if (error || !data?.value) return [];
+            return normalizeTiers(data.value);
+        } catch (err) {
+            logger.warn('vendor_markup_tiers_read_failed', { vendor: vendorName, message: err.message });
+            return [];
+        }
+    }
+
+    /**
+     * Validate and persist markup tiers for a vendor.
+     * Throws MarkupTierError (status 400) on invalid tiers.
+     */
+    async setVendorMarkupTiers(vendorName, tiers) {
+        const normalized = normalizeTiers(tiers);
+        const { error } = await supabase
+            .from('settings')
+            .upsert(
+                { key: `${vendorName}_markup_tiers`, value: normalized },
+                { onConflict: 'key' }
+            );
+        if (error) throw error;
+        return normalized;
+    }
+
+    /**
+     * Apply tiers to already-fetched variant rows [{id, base_price}]:
+     * matching rows get markup = tier.markup and sell_price recomputed,
+     * rows outside all ranges are left untouched.
+     */
+    async _applyTiersToVariantRows(variantRows, tiers) {
+        const updates = [];
+        const perTier = {};
+        let outOfRange = 0;
+
+        for (const variant of variantRows || []) {
+            const basePrice = Math.ceil(Number(variant.base_price) || 0);
+            const tier = findTier(tiers, basePrice);
+            if (!tier) {
+                outOfRange++;
+                continue;
+            }
+            updates.push({
+                id: variant.id,
+                markup: tier.markup,
+                sellPrice: Math.ceil(basePrice + tier.markup),
+            });
+            const label = tierLabel(tier);
+            perTier[label] = (perTier[label] || 0) + 1;
+        }
+
+        let failed = 0;
+        const UPDATE_CHUNK = 100;
+        for (let i = 0; i < updates.length; i += UPDATE_CHUNK) {
+            const chunk = updates.slice(i, i + UPDATE_CHUNK);
+            const results = await Promise.all(chunk.map(u =>
+                supabase
+                    .from('product_variants')
+                    .update({ markup: u.markup, sell_price: u.sellPrice })
+                    .eq('id', u.id)
+            ));
+            for (const r of results) {
+                if (r?.error) failed++;
+            }
+        }
+
+        return {
+            updated: updates.length - failed,
+            failed,
+            outOfRange,
+            totalVariants: (variantRows || []).length,
+            perTier,
+        };
+    }
+
+    /**
+     * Apply markup tiers to every prepaid variant of a vendor: when the
+     * variant's base_price falls in a tier, its markup becomes the tier
+     * markup and sell_price is recomputed. Variants outside all ranges are
+     * left untouched. Postpaid products are excluded (their markup is a
+     * service fee on the bill amount, not a base_price markup).
+     *
+     * @param {string} vendorName
+     * @param {Array} [tiersInput] - falls back to the saved tiers when omitted
+     */
+    async applyMarkupTiers(vendorName, tiersInput) {
+        let tiers;
+        try {
+            tiers = tiersInput !== undefined
+                ? normalizeTiers(tiersInput)
+                : await this.getVendorMarkupTiers(vendorName);
+        } catch (err) {
+            return { success: false, error: err.message };
+        }
+        if (!tiers.length) {
+            return { success: false, error: `Belum ada range markup tersimpan untuk vendor ${vendorName}.` };
+        }
+
+        // Prepaid product ids for this vendor (paginated past PostgREST caps).
+        const productIds = [];
+        let from = 0;
+        const PAGE_SIZE = 1000;
+        let hasMore = true;
+        while (hasMore) {
+            const { data, error } = await supabase
+                .from('products')
+                .select('id')
+                .eq('vendor', vendorName)
+                .eq('product_type', 'prepaid')
+                .range(from, from + PAGE_SIZE - 1);
+            if (error) return { success: false, error: error.message };
+            if (!data || data.length === 0) break;
+            productIds.push(...data.map(p => p.id));
+            hasMore = data.length === PAGE_SIZE;
+            from += PAGE_SIZE;
+        }
+
+        const variantRows = [];
+        const ID_CHUNK_SIZE = 100;
+        for (let c = 0; c < productIds.length; c += ID_CHUNK_SIZE) {
+            const idChunk = productIds.slice(c, c + ID_CHUNK_SIZE);
+            let chunkFrom = 0;
+            let chunkHasMore = true;
+
+            while (chunkHasMore) {
+                const { data: variants, error } = await supabase
+                    .from('product_variants')
+                    .select('id, base_price')
+                    .in('product_id', idChunk)
+                    .range(chunkFrom, chunkFrom + PAGE_SIZE - 1);
+                if (error) return { success: false, error: error.message };
+                if (!variants || variants.length === 0) break;
+
+                variantRows.push(...variants);
+                chunkHasMore = variants.length === PAGE_SIZE;
+                chunkFrom += PAGE_SIZE;
+            }
+        }
+
+        const applied = await this._applyTiersToVariantRows(variantRows, tiers);
+
+        cacheService.invalidateHome();
+        logger.info('vendor_markup_tiers_applied', {
+            vendor: vendorName,
+            updated: applied.updated,
+            failed: applied.failed,
+            outOfRange: applied.outOfRange,
+            totalVariants: applied.totalVariants,
+        });
+        return {
+            success: true,
+            vendor: vendorName,
+            tiers,
+            ...applied,
+        };
+    }
+
+    /**
+     * Saved markup-by-range tiers for one product (settings row
+     * `product_markup_tiers_<id>`). Returns [] when nothing valid is stored.
+     * Kept in settings (not products.metadata) so catalog syncs never wipe it.
+     */
+    async getProductMarkupTiers(productId) {
+        try {
+            const { data, error } = await supabase
+                .from('settings')
+                .select('value')
+                .eq('key', `product_markup_tiers_${productId}`)
+                .maybeSingle();
+            if (error || !data?.value) return [];
+            return normalizeTiers(data.value);
+        } catch (err) {
+            logger.warn('product_markup_tiers_read_failed', { productId: String(productId), message: err.message });
+            return [];
+        }
+    }
+
+    async setProductMarkupTiers(productId, tiers) {
+        const normalized = normalizeTiers(tiers);
+        const { error } = await supabase
+            .from('settings')
+            .upsert(
+                { key: `product_markup_tiers_${productId}`, value: normalized },
+                { onConflict: 'key' }
+            );
+        if (error) throw error;
+        return normalized;
+    }
+
+    /**
+     * Apply markup tiers to every variant of one product, matched by
+     * base_price. Variants outside all ranges are left untouched.
+     */
+    async applyProductMarkupTiers(productId, tiersInput) {
+        let tiers;
+        try {
+            tiers = tiersInput !== undefined
+                ? normalizeTiers(tiersInput)
+                : await this.getProductMarkupTiers(productId);
+        } catch (err) {
+            return { success: false, error: err.message };
+        }
+        if (!tiers.length) {
+            return { success: false, error: 'Belum ada range markup tersimpan untuk produk ini.' };
+        }
+
+        const variantRows = [];
+        const PAGE_SIZE = 1000;
+        let from = 0;
+        let hasMore = true;
+        while (hasMore) {
+            const { data, error } = await supabase
+                .from('product_variants')
+                .select('id, base_price')
+                .eq('product_id', productId)
+                .range(from, from + PAGE_SIZE - 1);
+            if (error) return { success: false, error: error.message };
+            if (!data || data.length === 0) break;
+            variantRows.push(...data);
+            hasMore = data.length === PAGE_SIZE;
+            from += PAGE_SIZE;
+        }
+
+        const applied = await this._applyTiersToVariantRows(variantRows, tiers);
+
+        cacheService.invalidateHome();
+        logger.info('product_markup_tiers_applied', {
+            productId: String(productId),
+            updated: applied.updated,
+            failed: applied.failed,
+            outOfRange: applied.outOfRange,
+            totalVariants: applied.totalVariants,
+        });
+        return {
+            success: true,
+            productId: String(productId),
+            tiers,
+            ...applied,
+        };
     }
 }
 

@@ -45,15 +45,45 @@ function toPublicVariant(variant, product) {
         required_fields: variant.required_fields || [],
         validation: variant.validation || {},
         provider_meta: sanitizeProviderMeta(variant.provider_meta, isPostpaid),
+        nominal_value: variant.provider_meta?.nominal_value || null,
         note: variant.note || '',
     };
 }
 
+/**
+ * Melo sells one nominal through several routes. Public payloads carry a
+ * single card per nominal (cheapest wins), matching productGrouping.
+ */
+function dedupeMeloPublicVariants(variants) {
+    const winners = new Map();
+    const passthrough = [];
+
+    for (const v of variants || []) {
+        const nominal = v.provider_meta?.nominal_value ?? v.nominal_value;
+        if (!nominal) {
+            passthrough.push(v);
+            continue;
+        }
+        const key = String(nominal);
+        const current = winners.get(key);
+        if (!current || (v.price ?? 0) < (current.price ?? 0) ||
+            ((v.price ?? 0) === (current.price ?? 0) && String(v.id) < String(current.id))) {
+            winners.set(key, v);
+        }
+    }
+
+    return [...winners.values(), ...passthrough]
+        .sort((a, b) => (a.price || 0) - (b.price || 0));
+}
+
 function toPublicProduct(product) {
     const isPostpaid = product?.product_type === 'postpaid';
-    const variants = (product?.product_variants || [])
+    const mapped = (product?.product_variants || [])
         .filter(v => v.is_active !== false && !v.is_hidden)
         .map(v => toPublicVariant(v, product));
+    const variants = product?.vendor === 'melo'
+        ? dedupeMeloPublicVariants(mapped)
+        : mapped;
 
     return {
         id: product.id,

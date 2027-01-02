@@ -259,6 +259,7 @@ async function resolveProductAndVariant(input) {
                     });
                 } else {
                     let chosen = null;
+                    let skipReason = null;
                     for (const candidate of candidates) {
                         if (originalVariant) {
                             if (variantCost(candidate) <= originalSellPrice) { chosen = candidate; break; }
@@ -269,6 +270,11 @@ async function resolveProductAndVariant(input) {
                                 break;
                             }
                         }
+                    }
+                    if (!chosen && originalSellPrice <= 0) {
+                        skipReason = 'invalid_original_price';
+                    } else if (!chosen) {
+                        skipReason = 'no_affordable_candidate';
                     }
 
                     if (chosen) {
@@ -291,6 +297,7 @@ async function resolveProductAndVariant(input) {
                             ...fallbackLog,
                             originalSellPrice,
                             candidateCount: candidates.length,
+                            skipReason,
                         });
                     }
                 }

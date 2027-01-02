@@ -321,20 +321,25 @@ async function createPayment(req, res) {
                     } else {
                         const paidAmount = Number(amount);
                         let chosen = null;
-                        for (const candidate of candidates) {
-                            if (originalVariant) {
-                                // Harga yang dikirim harus harga varian lama yang tampil.
-                                if (paidAmount !== originalSellPrice) break;
-                                if (variantCost(candidate) <= paidAmount) { chosen = candidate; break; }
-                            } else {
-                                // Varian lama sudah hilang: pakai kandidat yang harga
-                                // jual maupun modalnya tidak melebihi pembayaran.
-                                const candidateSell = Math.ceil(Number(candidate.sell_price || 0));
-                                if (candidateSell > 0 && candidateSell <= paidAmount && variantCost(candidate) <= paidAmount) {
-                                    chosen = candidate;
-                                    break;
+                        let skipReason = null;
+                        if (originalVariant && paidAmount !== originalSellPrice) {
+                            // Harga yang dikirim harus harga varian lama yang tampil.
+                            skipReason = 'price_mismatch';
+                        } else {
+                            for (const candidate of candidates) {
+                                if (originalVariant) {
+                                    if (variantCost(candidate) <= paidAmount) { chosen = candidate; break; }
+                                } else {
+                                    // Varian lama sudah hilang: pakai kandidat yang harga
+                                    // jual maupun modalnya tidak melebihi pembayaran.
+                                    const candidateSell = Math.ceil(Number(candidate.sell_price || 0));
+                                    if (candidateSell > 0 && candidateSell <= paidAmount && variantCost(candidate) <= paidAmount) {
+                                        chosen = candidate;
+                                        break;
+                                    }
                                 }
                             }
+                            if (!chosen) skipReason = 'no_affordable_candidate';
                         }
 
                         if (chosen) {
@@ -357,6 +362,7 @@ async function createPayment(req, res) {
                                 paidAmount,
                                 originalSellPrice,
                                 candidateCount: candidates.length,
+                                skipReason,
                             });
                         }
                     }

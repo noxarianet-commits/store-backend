@@ -135,8 +135,13 @@ async function findVariantInProduct(db, productId, variantId, columns) {
 async function resolveCheckoutVariant(db, product, { variantId, sku, variantName } = {}) {
     const target = String(variantId || sku || '').trim();
     const skuKey = String(sku || '').trim();
+    const hasIdentifier = Boolean(target || skuKey);
 
-    const matchesTarget = (v) => {
+    // Identifier match is exact. variant_name must never win over an explicit
+    // SKU: Melo (and similar grouped catalogs) expose dozens of routes with
+    // the same display name ("Rp. 14.000"), so name matching could silently
+    // pick an unrelated hidden SKU and break pricing/fallback decisions.
+    const matchesIdentifier = (v) => {
         if (!v) return false;
         if (target && (
             String(v.vendor_variant_id ?? '') === target ||
@@ -147,9 +152,10 @@ async function resolveCheckoutVariant(db, product, { variantId, sku, variantName
             String(v.metadata?.sku ?? '') === skuKey ||
             String(v.vendor_variant_id ?? '') === skuKey
         )) return true;
-        if (variantName && v.name === variantName) return true;
         return false;
     };
+    const matchesName = (v) => Boolean(v && variantName && v.name === variantName);
+    const matchesTarget = hasIdentifier ? matchesIdentifier : matchesName;
 
     let variant = (product?.product_variants || []).find(matchesTarget) || null;
     if (!variant && Array.isArray(product?.variants)) {
@@ -157,23 +163,25 @@ async function resolveCheckoutVariant(db, product, { variantId, sku, variantName
     }
     if (variant) return { product, variant };
 
-    // Direct lookup inside the resolved product (embedded list may be capped).
-    if (product?.id && target) {
-        const inProduct = await findVariantInProduct(db, product.id, target, '*');
-        if (inProduct.error) return { product, variant: null, error: inProduct.error };
-        if (inProduct.data) return { product, variant: inProduct.data };
+    // Explicit identifiers only from here on; a name-only match would be
+    // ambiguous for grouped variants.
+    const lookupKeys = hasIdentifier
+        ? [target, skuKey].filter((key, index, arr) => key && arr.indexOf(key) === index)
+        : [];
 
-        if (skuKey && skuKey !== target) {
-            const bySku = await findVariantInProduct(db, product.id, skuKey, '*');
-            if (bySku.error) return { product, variant: null, error: bySku.error };
-            if (bySku.data) return { product, variant: bySku.data };
+    // Direct lookup inside the resolved product (embedded list may be capped).
+    if (product?.id && lookupKeys.length > 0) {
+        for (const key of lookupKeys) {
+            const inProduct = await findVariantInProduct(db, product.id, key, '*');
+            if (inProduct.error) return { product, variant: null, error: inProduct.error };
+            if (inProduct.data) return { product, variant: inProduct.data };
         }
     }
 
     // Global fallback: the variant lives under a different product than the
     // resolved one. Resolve the owner product and the variant inside it.
-    if (target) {
-        const global = await findVariantByPublicId(db, target, 'id, product_id, vendor_variant_id');
+    for (const key of lookupKeys) {
+        const global = await findVariantByPublicId(db, key, 'id, product_id, vendor_variant_id');
         if (global.error) return { product, variant: null, error: global.error };
 
         const ownerId = global.data?.product_id;
@@ -181,7 +189,7 @@ async function resolveCheckoutVariant(db, product, { variantId, sku, variantName
             const owner = await findProductByAnyId(db, ownerId, '*');
             if (owner.error) return { product, variant: null, error: owner.error };
             if (owner.data) {
-                const inOwner = await findVariantInProduct(db, owner.data.id, target, '*');
+                const inOwner = await findVariantInProduct(db, owner.data.id, key, '*');
                 if (inOwner.error) return { product: owner.data, variant: null, error: inOwner.error };
                 return { product: owner.data, variant: inOwner.data || null };
             }

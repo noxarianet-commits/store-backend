@@ -4,6 +4,7 @@ const cacheService = require('./cacheService');
 const { toBigIntId } = require('../utils/dbIds');
 const { findVariantByPublicId, findVariantInProduct } = require('../utils/productLookup');
 const { normalizeTiers, findTier, tierLabel } = require('../utils/markupTiers');
+const { repairMeloVariantVisibility } = require('../utils/meloFallback');
 const { logger } = require('../utils/logger');
 
 /**
@@ -392,6 +393,12 @@ class ProductSyncService {
             }
 
             const variantRows = Array.from(variantRowMap.values());
+            if (vendorName === 'melo' && variantRows.length > 0) {
+                const repaired = repairMeloVariantVisibility(variantRows);
+                if (repaired > 0) {
+                    logger.info('melo_sync_visibility_repaired', { repaired });
+                }
+            }
 
             // Upsert variants to product_variants table in chunks of 100
             const VAR_CHUNK_SIZE = 100;

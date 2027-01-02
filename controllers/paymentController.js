@@ -9,6 +9,7 @@ const cacheService = require('../services/cacheService');
 const balanceService = require('../services/balanceService');
 const orderFulfillmentService = require('../services/orderFulfillmentService');
 const { findProductByAnyId, findProductByExternalId, findVariantByPublicId, resolveCheckoutVariant } = require('../utils/productLookup');
+const { findMeloNominalFallbackCandidates, parseNominalValue, variantCost } = require('../utils/meloFallback');
 const { withReadRetry, isTransientError } = require('../utils/dbRetry');
 const { logger } = require('../utils/logger');
 const { normalizePhoneNumber, normalizeNotePhoneNumber } = require('../utils/phoneUtils');
@@ -279,9 +280,97 @@ async function createPayment(req, res) {
             dbProduct = fallbackProduct;
         }
 
-        const matchedVariant = resolvedVariant.variant;
+        let matchedVariant = resolvedVariant.variant;
+        let meloNominalFallback = null;
+        const hasExplicitFlashItem = flash_sale_item_id !== undefined && flash_sale_item_id !== null && String(flash_sale_item_id).trim() !== '';
+
         if (!matchedVariant || matchedVariant.is_active === false || matchedVariant.is_hidden === true) {
-            return res.status(404).json({ error: 'Varian produk tidak ditemukan atau sedang tidak aktif' });
+            // Melo: SKU bisa berubah nonaktif di vendor di sela sync harian.
+            // Sebelum menolak checkout, cari SKU aktif lain dengan nominal sama
+            // di produk yang sama dan tetap jual dengan harga yang sudah tampil
+            // (hanya dipakai bila modal SKU pengganti masih di bawah harga bayar).
+            if (dbProduct.vendor === 'melo' && !hasExplicitFlashItem) {
+                const originalVariant = matchedVariant || null;
+                const originalSellPrice = originalVariant
+                    ? Math.ceil(Number(originalVariant.sell_price || originalVariant.price || 0))
+                    : 0;
+                const nominalValue = originalVariant?.provider_meta?.nominal_value
+                    || parseNominalValue(originalVariant?.name || variant_name);
+                const fallbackLog = {
+                    productId: dbProduct.id,
+                    requestedVariantId: targetVariantId,
+                    originalVariantId: originalVariant?.vendor_variant_id || null,
+                    nominalValue,
+                    reason: originalVariant
+                        ? (originalVariant.is_active === false ? 'inactive' : 'hidden')
+                        : 'missing',
+                };
+
+                if (nominalValue > 0) {
+                    const { data: candidates, error: fbError } = await findMeloNominalFallbackCandidates(supabase, {
+                        productId: dbProduct.id,
+                        nominalValue,
+                        excludeInternalIds: originalVariant?.id ? [originalVariant.id] : [],
+                    });
+
+                    if (fbError) {
+                        logger.warn('melo_checkout_sku_fallback_lookup_failed', {
+                            ...fallbackLog,
+                            code: fbError.code,
+                        });
+                    } else {
+                        const paidAmount = Number(amount);
+                        let chosen = null;
+                        for (const candidate of candidates) {
+                            if (originalVariant) {
+                                // Harga yang dikirim harus harga varian lama yang tampil.
+                                if (paidAmount !== originalSellPrice) break;
+                                if (variantCost(candidate) <= paidAmount) { chosen = candidate; break; }
+                            } else {
+                                // Varian lama sudah hilang: pakai kandidat yang harga
+                                // jual maupun modalnya tidak melebihi pembayaran.
+                                const candidateSell = Math.ceil(Number(candidate.sell_price || 0));
+                                if (candidateSell > 0 && candidateSell <= paidAmount && variantCost(candidate) <= paidAmount) {
+                                    chosen = candidate;
+                                    break;
+                                }
+                            }
+                        }
+
+                        if (chosen) {
+                            meloNominalFallback = {
+                                fromVariantId: originalVariant?.vendor_variant_id || null,
+                                toVariantId: chosen.vendor_variant_id,
+                                nominalValue,
+                                reason: fallbackLog.reason,
+                            };
+                            matchedVariant = chosen;
+                            logger.warn('melo_checkout_sku_fallback', {
+                                ...fallbackLog,
+                                toVariantId: chosen.vendor_variant_id,
+                                paidAmount,
+                                fallbackBasePrice: variantCost(chosen),
+                            });
+                        } else {
+                            logger.info('melo_checkout_sku_fallback_skipped', {
+                                ...fallbackLog,
+                                paidAmount,
+                                originalSellPrice,
+                                candidateCount: candidates.length,
+                            });
+                        }
+                    }
+                } else {
+                    logger.info('melo_checkout_sku_fallback_skipped', {
+                        ...fallbackLog,
+                        reason: 'nominal_unknown',
+                    });
+                }
+            }
+
+            if (!matchedVariant || matchedVariant.is_active === false || matchedVariant.is_hidden === true) {
+                return res.status(404).json({ error: 'Varian produk tidak ditemukan atau sedang tidak aktif' });
+            }
         }
 
         // Tentukan vendor sebenarnya dari produk di database
@@ -297,7 +386,11 @@ async function createPayment(req, res) {
         const sellPrice = matchedVariant.sell_price || matchedVariant.price || 0;
         const isOpenDenomVariant = Boolean(matchedVariant.provider_meta && matchedVariant.provider_meta.open_denom);
 
-        if (isOpenDenomVariant) {
+        if (meloNominalFallback) {
+            // Fallback SKU: harga pelanggan dikunci ke harga varian lama yang
+            // tampil (amount sudah divalidasi terhadap harga varian lama di atas).
+            expectedAmount = Number(amount);
+        } else if (isOpenDenomVariant) {
             if (!provider_qty || typeof provider_qty !== 'number' || provider_qty <= 0) {
                 return res.status(400).json({ error: 'Nominal (provider_qty) wajib diisi untuk produk ini' });
             }
@@ -315,7 +408,7 @@ async function createPayment(req, res) {
         let flashSale = null;
         let flashSaleItemId = null;
         let productPromo = null;
-        if (!isOpenDenomVariant) {
+        if (!isOpenDenomVariant && !meloNominalFallback) {
             const explicitFlashItemId = flash_sale_item_id !== undefined && flash_sale_item_id !== null && String(flash_sale_item_id).trim() !== '';
             if (explicitFlashItemId) {
                 const resolvedFlash = await flashSaleService.resolveCheckoutFlashItem({

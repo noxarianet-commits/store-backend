@@ -151,11 +151,12 @@ class MeloAdapter extends VendorAdapter {
         });
     }
 
-    _handleError(error, context) {
+    _handleError(error, context, extra = {}) {
         if (error.response) {
             const { status, data } = error.response;
             meloLog.error('melo_request_failed', {
                 context,
+                ...extra,
                 status,
                 errorCode: data?.error_code || null,
                 message: data?.message || error.message,
@@ -169,7 +170,7 @@ class MeloAdapter extends VendorAdapter {
                 data,
             };
         }
-        meloLog.error('melo_request_failed', { context, message: error.message });
+        meloLog.error('melo_request_failed', { context, ...extra, message: error.message });
         return {
             success: false,
             status: 0,
@@ -560,15 +561,29 @@ class MeloAdapter extends VendorAdapter {
             };
 
             if (status === 'failed') {
+                meloLog.warn('melo_order_create_failed', {
+                    refId: String(refId),
+                    sku: String(sku),
+                    vendorStatus: data.status || null,
+                    errorCode: data.error_code || null,
+                    message: data.message || data.error_code || 'Transaksi gagal di Melo',
+                });
                 return {
                     ...base,
                     success: false,
                     message: data.message || data.error_code || 'Transaksi gagal di Melo',
+                    error_code: data.error_code || null,
                 };
             }
+            meloLog.info('melo_order_created', {
+                refId: String(refId),
+                sku: String(sku),
+                status: status === 'success' ? 'success' : 'processing',
+                transactionId: data.id || null,
+            });
             return { ...base, success: true, status: status === 'success' ? 'success' : 'processing' };
         } catch (error) {
-            return this._handleError(error, 'createOrder');
+            return this._handleError(error, 'createOrder', { refId: String(refId), sku: String(sku) });
         }
     }
 
@@ -600,7 +615,7 @@ class MeloAdapter extends VendorAdapter {
             }
             return { success: true, status: 'processing', data };
         } catch (error) {
-            return this._handleError(error, 'checkOrderStatus');
+            return this._handleError(error, 'checkOrderStatus', { refId: String(refId || '') });
         }
     }
 

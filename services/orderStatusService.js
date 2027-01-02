@@ -232,7 +232,14 @@ async function settleFailedOrder(order, message, reason) {
 }
 
 async function markCompleted(order, statusResult) {
-    const sn = statusResult.sn || order.vendor_invoice || null;
+    const resultLicenses = Array.isArray(statusResult.licenses)
+        ? statusResult.licenses.filter((value) => value !== null && value !== undefined && String(value).trim() !== '')
+        : [];
+    const sn = statusResult.sn || resultLicenses[0] || order.vendor_invoice || null;
+    const licenses = resultLicenses.length > 0
+        ? resultLicenses
+        : (sn ? [sn] : (order.account_details?.licenses || []));
+    const vendorInvoice = statusResult.invoice || order.vendor_invoice || sn;
     const wasFailed = ['FAILED', 'REFUND_PENDING', 'REFUNDED'].includes(String(order.status || '').toUpperCase());
 
     // Kalau order sempat gagal dan saldonya sudah dikembalikan, kembalikan
@@ -243,7 +250,7 @@ async function markCompleted(order, statusResult) {
         ...(order.account_details || {}),
         sn,
         serial_number: sn,
-        licenses: sn ? [sn] : (order.account_details?.licenses || []),
+        licenses,
         vendor_status_raw: statusResult.data?.raw || order.account_details?.vendor_status_raw || null,
         completed_at: new Date().toISOString(),
     };
@@ -264,7 +271,7 @@ async function markCompleted(order, statusResult) {
         .update({
             status: 'COMPLETED',
             vendor_status: 'success',
-            vendor_invoice: sn,
+            vendor_invoice: vendorInvoice,
             error_message: null,
             account_details: accountDetails,
         })
@@ -292,10 +299,10 @@ async function markCompleted(order, statusResult) {
         ...order,
         status: 'COMPLETED',
         account_details: accountDetails,
-        vendor_invoice: sn,
+        vendor_invoice: vendorInvoice,
     });
 
-    return { ...order, status: 'COMPLETED', account_details: accountDetails, vendor_invoice: sn };
+    return { ...order, status: 'COMPLETED', account_details: accountDetails, vendor_invoice: vendorInvoice };
 }
 
 async function markFailed(order, statusResult) {

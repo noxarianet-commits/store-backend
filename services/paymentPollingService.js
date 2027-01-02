@@ -602,7 +602,9 @@ class PaymentPollingService {
 
     async pollProcessingOrders() {
         // Reserved for active vendors if background status polling is needed.
-        // Sekalipay and OkeConnect handle fulfillment completions via webhooks.
+        // PROCESSING orders (including Sekalipay) are reconciled by
+        // orderStatusService.reconcileProcessingOrders() every 5 minutes, and
+        // on demand via refreshIfStale() when a status screen is opened.
     }
 }
 

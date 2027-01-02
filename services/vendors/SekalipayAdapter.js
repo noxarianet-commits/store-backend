@@ -32,6 +32,133 @@ function normalizeItemGroups(items) {
     return items;
 }
 
+function toArray(value) {
+    if (Array.isArray(value)) return value;
+    if (value && typeof value === 'object') return [value];
+    return [];
+}
+
+/**
+ * Map Sekalipay's transaction status to the contract consumed by
+ * orderStatusService.refreshIfStale(): 'success' | 'failed' | 'processing'.
+ * `pending` and `paid` still mean the order is being processed.
+ */
+function normalizeOrderStatus(rawStatus) {
+    const status = String(rawStatus || '').trim().toLowerCase();
+    if (['completed', 'complete', 'success', 'sukses', 'delivered'].includes(status)) return 'success';
+    if (['canceled', 'cancelled', 'failed', 'fail', 'gagal', 'refunded'].includes(status)) return 'failed';
+    return 'processing';
+}
+
+/**
+ * Parse GET /v1/trx/{ref_id} payload into the normalized status result.
+ * Extracts serials/licenses from auto, H2H, and SMM result shapes.
+ */
+function parseTransactionStatus(data) {
+    const tx = data && typeof data === 'object' ? data : {};
+    const rawStatus = String(tx.status || '').trim();
+    const rawLower = rawStatus.toLowerCase();
+
+    const items = toArray(tx.items);
+
+    const h2hResults = [
+        ...toArray(tx.h2h_results),
+        ...items.flatMap((item) => toArray(item?.h2h_results)),
+    ];
+    const smmResults = [
+        ...toArray(tx.smm_results),
+        ...items.flatMap((item) => toArray(item?.smm_results)),
+    ];
+
+    const addUnique = (list, value) => {
+        if (value === null || value === undefined) return;
+        const text = String(value).trim();
+        if (text && !list.includes(text)) list.push(text);
+    };
+
+    const licenses = [];
+    toArray(tx.licenses).forEach((lic) => addUnique(licenses, lic));
+    for (const item of items) {
+        toArray(item?.licenses).forEach((lic) => addUnique(licenses, lic));
+        addUnique(licenses, item?.sn);
+        addUnique(licenses, item?.serial_number);
+    }
+
+    const fulfilledSerials = [];
+    const failedH2h = [];
+    for (const result of h2hResults) {
+        const sn = String(result?.sn ?? '').trim();
+        if (!sn) continue;
+        if (/^failed\s*:/i.test(sn)) {
+            failedH2h.push(sn.replace(/^failed\s*:\s*/i, '').trim() || sn);
+        } else {
+            addUnique(fulfilledSerials, sn);
+        }
+    }
+
+    const smmCompleted = [];
+    const smmFailed = [];
+    const smmPending = [];
+    for (const result of smmResults) {
+        const s = String(result?.status || '').trim().toLowerCase();
+        if (['completed', 'complete', 'success', 'partial'].includes(s)) smmCompleted.push(result);
+        else if (['canceled', 'cancelled', 'failed', 'fail', 'error', 'refunded'].includes(s)) smmFailed.push(result);
+        else smmPending.push(result);
+    }
+
+    const serials = [];
+    licenses.forEach((value) => addUnique(serials, value));
+    fulfilledSerials.forEach((value) => addUnique(serials, value));
+
+    let status = normalizeOrderStatus(rawStatus);
+    let message = null;
+
+    if (status === 'success') {
+        const allH2hFailed = h2hResults.length > 0 && fulfilledSerials.length === 0 && failedH2h.length > 0;
+        const allSmmFailed = smmResults.length > 0 && smmCompleted.length === 0 && smmPending.length === 0 && smmFailed.length > 0;
+        if (allH2hFailed) {
+            status = 'failed';
+            message = `Transaksi gagal di Sekalipay: ${failedH2h[0]}`;
+        } else if (allSmmFailed) {
+            status = 'failed';
+            message = `Transaksi gagal di Sekalipay: SMM ${String(smmFailed[0]?.status || 'failed')}`;
+        } else if (smmResults.length > 0 && smmCompleted.length === 0) {
+            // Order is marked completed, but SMM delivery is still in progress.
+            status = 'processing';
+        }
+    } else if (status === 'failed') {
+        if (failedH2h.length > 0) {
+            message = `Transaksi gagal di Sekalipay: ${failedH2h[0]}`;
+        } else if (['canceled', 'cancelled'].includes(rawLower)) {
+            message = 'Order dibatalkan oleh Sekalipay';
+        } else if (rawLower === 'refunded') {
+            message = 'Order direfund oleh Sekalipay';
+        } else {
+            message = `Transaksi gagal di Sekalipay (${rawStatus || 'failed'})`;
+        }
+    }
+
+    const sn = serials[0] || null;
+
+    return {
+        status,
+        sn,
+        invoice: tx.invoice || null,
+        ...(serials.length > 0 ? { licenses: serials } : {}),
+        ...(message ? { message } : {}),
+        data: {
+            raw: status === 'failed' ? message : (rawStatus || status),
+            status,
+            vendor_status: rawStatus || null,
+            invoice: tx.invoice || null,
+            ref_id: tx.ref_id || null,
+            ...(h2hResults.length > 0 ? { h2h_results: h2hResults } : {}),
+            ...(smmResults.length > 0 ? { smm_results: smmResults } : {}),
+            ...(serials.length > 0 ? { licenses: serials } : {}),
+        },
+    };
+}
+
 /**
  * Sekalipay Reseller API Adapter.
  * Integrates directly with Sekalipay Reseller API v1 endpoints.
@@ -311,15 +438,45 @@ class SekalipayAdapter extends VendorAdapter {
     }
 
     /**
-     * Get transaction detail.
+     * Get transaction detail and normalize the status so missed-webhook
+     * reconciliation can complete/fail PROCESSING orders.
+     * @param {string} refId - Our ref_id (order id) or Sekalipay invoice.
+     * @param {Object} options - { fallbackRefId }
      */
-    async checkOrderStatus(refId) {
+    async checkOrderStatus(refId, options = {}) {
+        if (!refId) {
+            return { success: false, message: 'ref_id wajib diisi' };
+        }
+
+        const fetchTransaction = (id) => this.client.get(`/v1/trx/${encodeURIComponent(String(id))}`);
+
         try {
-            const res = await this.client.get(`/v1/trx/${refId}`);
+            let res;
+            try {
+                res = await fetchTransaction(refId);
+            } catch (error) {
+                const responseMessage = String(error.response?.data?.message || '');
+                const notFound = error.response?.status === 404 ||
+                    /NOT_FOUND|NOT FOUND|TIDAK DITEMUKAN/i.test(responseMessage);
+                const fallbackRefId = options?.fallbackRefId;
+                if (!notFound || !fallbackRefId || String(fallbackRefId) === String(refId)) {
+                    throw error;
+                }
+                res = await fetchTransaction(fallbackRefId);
+            }
+
+            const payload = res.data;
+            if (!payload || payload.data === undefined || payload.data === null) {
+                return {
+                    success: false,
+                    message: payload?.message || 'RESPONSE_DATA_MISSING',
+                    data: payload,
+                };
+            }
+
             return {
                 success: true,
-                data: res.data.data,
-                status: res.data.data?.status,
+                ...parseTransactionStatus(payload.data),
             };
         } catch (error) {
             return this._handleError(error, `checkOrderStatus(${refId})`);
@@ -383,3 +540,7 @@ class SekalipayAdapter extends VendorAdapter {
 }
 
 module.exports = SekalipayAdapter;
+module.exports.__test = {
+    normalizeOrderStatus,
+    parseTransactionStatus,
+};

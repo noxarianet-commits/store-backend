@@ -13,6 +13,10 @@ const THEME_PRESET_IDS = Object.freeze([
     'imlek',
     'cyber',
     'halloween',
+    'ocean',
+    'emerald',
+    'sunset',
+    'royal',
 ]);
 
 const DEFAULT_THEME_ID = 'default';
